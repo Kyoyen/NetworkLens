@@ -216,7 +216,7 @@ class TUITest(unittest.TestCase):
 
     def test_raw_view_and_first_use_explain_sharing_limits(self):
         initial = self.text({})
-        self.assertIn("实际节点和 App 内部请求", initial)
+        self.assertIn("节点服务器配置和 App 内部请求", initial)
         self.ui.page = 2
         self.assertIn("请勿直接外发", self.text(dict(samples=[snapshot()])))
 
@@ -248,6 +248,74 @@ class TUITest(unittest.TestCase):
                     self.assertNotIn("example.com", package.read("report.html").decode("utf-8"))
             finally:
                 manager.close()
+
+    def test_proxy_page_separates_selected_group_from_actual_hit(self):
+        sample = snapshot()
+        sample["proxy_runtime"] = dict(captured_at="2026-11-16T16:00:00+08:00", limitations=["仅覆盖当前连接"], clients=[
+            dict(app="Stash", status="ok", source="本机只读控制接口", mode="rule",
+                 groups=[dict(name="策略A", type="Selector", selected="选择节点A")],
+                 connections=[dict(host="private.example", destination_ip="192.0.2.1", destination_port="443", network="tcp",
+                                   rule="DomainSuffix", rule_payload="private.example", chains=["实际节点B", "策略B"], start="2026-11-16T15:59:00")])])
+        self.ui.action("8", {})
+        text = self.text(dict(samples=[sample]))
+        self.assertIn("规则模式", text)
+        self.assertIn("策略组当前选择", text)
+        self.assertIn("选择节点A", text)
+        self.assertNotIn("private.example", text)
+        self.ui.action("v", {})
+        text = self.text(dict(samples=[sample]))
+        self.assertIn("实际连接 1/1", text)
+        self.assertIn("实际节点B", text)
+        self.assertIn("DomainSuffix", text)
+        self.assertIn("请勿直接外发", text)
+        self.assertNotIn("选择节点A", text)
+        self.assertIn("所属 App", text)
+
+    def test_proxy_read_failure_keeps_manual_steps_and_no_connection_limit(self):
+        sample = snapshot()
+        sample["proxy_runtime"] = dict(clients=[dict(app="Test", status="unknown", reason="控制端口未响应",
+                                                       manual_steps=["到代理软件查看连接页"], groups=[], connections=[])])
+        self.ui.page = 8
+        text = self.text(dict(samples=[sample]))
+        self.assertIn("控制端口未响应", text)
+        self.assertIn("手动查看：到代理软件查看连接页", text)
+        self.ui.action("v", {})
+        self.assertIn("已结束的短连接可能未返回", self.text(dict(samples=[sample])))
+
+    @patch("netlens.tui.subprocess.run")
+    def test_share_options_invalidate_review_until_regenerated(self, execute):
+        state = dict(samples=[snapshot()], session_id="live")
+        self.ui.action("7", state)
+        self.ui.action("d", state)
+        self.ui.action("k", state)
+        self.assertEqual(self.ui.share_preview, {})
+        self.assertTrue(self.ui.share_dirty)
+        self.ui.action("s", state)
+        self.ui.action("e", state)
+        execute.assert_not_called()
+        self.manager.export.assert_not_called()
+        self.ui.action("r", state)
+        self.manager.prepare_share.assert_called_with(session_id="live", options={"include_domains": True, "include_connections": True})
+        self.assertFalse(self.ui.share_dirty)
+        self.ui.action("e", state)
+        self.manager.export.assert_called_once_with(session_id="live", fmt="zip", review_id="review-old", reviewed=True)
+
+    def test_share_context_and_notes_choices_reach_preview(self):
+        state = dict(samples=[snapshot()], session_id="live")
+        self.ui.page = 7
+        self.ui.prompt = Mock(return_value="切换 Wi-Fi 后 App 请求失败")
+        self.ui.action("i", state)
+        self.ui.action("o", state)
+        self.ui.action("x", state)
+        self.ui.action("r", state)
+        self.manager.prepare_share.assert_called_with(session_id="live", options={"context": "切换 Wi-Fi 后 App 请求失败", "include_notes": True, "include_raw": True})
+
+    @patch("netlens.tui.subprocess.run", side_effect=FileNotFoundError("pbcopy"))
+    def test_clipboard_failure_has_local_fallback(self, execute):
+        self.ui.page = 7
+        self.ui.share_preview = safe_preview()
+        with self.assertRaisesRegex(RuntimeError, "第 7 页查看全文"):
+            self.ui.action("s", dict(samples=[snapshot()]))
 
 
 if __name__ == "__main__":

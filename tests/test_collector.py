@@ -88,7 +88,7 @@ class CollectorTests(unittest.TestCase):
         captured = {}
         def fake_run(item, timeout, env):
             captured.update(args=item[2], env=env)
-            return {'id': item[0], 'output': '403\t0.2\t0.01\t0.03\t0.1\t1.2.3.4', 'error': '', 'returncode': 0}
+            return {'id': item[0], 'output': '403\t0.2\t0.01\t0.03\t0.1\t1.2.3.4\t0.15', 'error': '', 'returncode': 0}
         with patch('netlens.collector.run_command', fake_run), patch.dict(os.environ, {'HTTPS_PROXY': 'http://secret:password@host:80'}):
             result, _ = probe('https://example.com/')
         self.assertEqual(captured['args'][1], '--disable')
@@ -96,6 +96,8 @@ class CollectorTests(unittest.TestCase):
         self.assertNotIn('HTTPS_PROXY', captured['env'])
         self.assertEqual(result['status'], 'warn')
         self.assertEqual(result['latency_ms'], 200)
+        self.assertEqual(result['remote_ip'], '1.2.3.4')
+        self.assertEqual(result['ttfb_ms'], 150)
         self.assertEqual(result['returncode'], 0)
         self.assertTrue(result['transfer_complete'])
         self.assertFalse(result['limits']['follow_redirects'])

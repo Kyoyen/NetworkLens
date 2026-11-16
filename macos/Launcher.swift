@@ -13,8 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var modal = false
     var downloadNames: [ObjectIdentifier: String] = [:]
     var selectedView = "overview"
-    let views = ["overview", "timeline", "history", "evidence", "guide", "share"]
-    let titles = ["当前检查", "持续观察", "检查记录", "原始信息", "使用帮助", "搜索与求助"]
+    let views = ["overview", "timeline", "share", "history", "evidence", "guide"]
+    let titles = ["当前检查", "持续观察", "搜索与求助", "检查记录", "原始信息", "帮助与排查"]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)

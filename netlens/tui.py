@@ -123,7 +123,8 @@ HELP = [
     ("记下你做过的操作", "按 N，输入例如‘11:20 切换到手机热点’。把真实操作与自动记录的变化放在同一时间线上，能帮助判断异常从哪里开始。"),
     ("搜索与求助", "按 7 查看自动整理的短搜索词和问题描述。按 S 复制搜索词，在有网的设备上粘贴到搜索引擎；按 P 复制问题描述，补上故障 App、实际操作和报错。默认文本隐藏域名、路径和设备标识。复制仅在按键后发生，不会联网发送。"),
     ("带到另一台设备求助", "按 E 先查看分享预览、内容范围和隐私说明；确认后按 Y 保存 ZIP，Esc 取消。解压后先用浏览器打开 report.html 检查内容，再传输 ZIP。交给其他 Agent 时请它先读「交给Agent.md」。默认包不含原始命令输出和人工备注；本机第 2 页的原文不要直接外发。"),
-    ("检查范围与缺失信息", "可采集本机接口、路由、DNS、系统代理、可见 VPN 状态和所选网址的请求结果，并记录变化。未采集代理软件的完整规则、实际节点配置、App 内部请求、账号登录状态或数据包内容。系统代理和路由信息不能独立证明某个 App 使用了哪个出口；这些缺口应在求助时明确说明。"),
+    ("检查范围与缺失信息", "可采集本机接口、路由、DNS、系统代理、可见 VPN 状态和所选网址的请求结果，并记录变化。按 8 查看受支持代理软件返回的模式、策略组当前选择和连接命中摘要。完整规则、节点服务器配置、App 内部请求、账号登录状态和数据包内容未采集；控制接口读取失败时会说明原因和手动查看方法。"),
+    ("代理选择与实际命中", "按 8 查看代理快照：G 显示捕获时的模式和策略组选择，V 显示实际连接记录；[ 和 ] 切换记录。某组当前选择了一个节点，并不能证明所有网站使用它；单条连接的规则和代理链才是该连接的命中依据。连接可能来自其他应用，已结束的短连接也可能不在快照中。页面含本机访问记录，请勿直接外发。"),
     ("查看以前的记录", "按 H 打开历史记录，上下键选择、Enter 查看。历史模式显示这段记录的最后一次检查及已记录的变化；按 E 导出整段记录的全部检查。按 L 返回实时；按 C 也会返回实时并发起新检查。历史查看不会停止后台观察。"),
     ("网络接口", "Wi-Fi、以太网和 VPN 都会建立接口。en0 等通常是物理接口，utun 是虚拟隧道。接口存在或处于 active 状态，不等于已经能访问互联网。"),
     ("路由与 TUN", "路由告诉系统从哪里发出数据。默认路由经过 utun 时，关闭系统代理开关后，流量仍可能进入 VPN 或代理隧道。‘未指定代理’测试也不能绕过操作系统的隧道。"),
@@ -150,6 +151,10 @@ class TerminalUI:
         self.issue_index = 0
         self.help_query = ""
         self.share_preview: dict[str, Any] = {}
+        self.proxy_view = "groups"
+        self.connection_index = 0
+        self.share_options: dict[str, Any] = {}
+        self.share_dirty = False
 
     def put(self, y: int, x: int, text: Any, attr: int = 0):
         h, w = self.screen.getmaxyx()
@@ -190,14 +195,20 @@ class TerminalUI:
                 add("按 C 检查此刻的网络；按 M 连续观察十分钟。")
                 add("先按 4 填写出问题的网址；按 H 查看以前的记录。")
                 add("检查会访问所选站点，并在本机保存结果。")
-                add("可读取接口、路由、DNS、系统代理与 VPN 状态；未采集代理完整规则、实际节点和 App 内部请求。")
+                add("可读取接口、路由、DNS、系统代理与 VPN 状态；按 8 查看支持的代理模式、策略组选择与连接摘要。")
+                add("完整规则、节点服务器配置和 App 内部请求未采集。")
                 add("完成后按 7 复制搜索词和问题描述，或按 E 预览并导出求助包。")
             else:
                 summary = sample.get("summary") or {}
                 add(summary.get("title", "已完成采集"), summary.get("level", "unknown"), True)
                 add(summary.get("detail", ""))
+                clients = (sample.get("proxy_runtime") or {}).get("clients") or []
+                known = [client for client in clients if client.get("mode")]
+                if known:
+                    names = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
+                    short("代理：" + "；".join(f"{c.get('app', '')} · {names.get(c['mode'], c['mode'])} · {len(c.get('groups') or [])} 组选择" for c in known) + " · 按 8 核对实际命中")
                 add(f"最近检查 {clock(sample.get('timestamp'))} · 5 排查详情 · 2 配置与原始信息")
-                add("需要外部协助：7 搜索与求助 · E 预览导出")
+                add("8 代理模式与实际命中 · 7 搜索与求助 · E 预览导出")
                 add()
                 for probe in sample.get("probes", []):
                     try:
@@ -315,8 +326,13 @@ class TerminalUI:
         elif self.page == 7:
             add("搜索与求助", bold=True)
             add("S 复制搜索词 · P 复制问题描述 · A 复制 Agent 交接词 · E 预览导出")
+            for key, option, label in (("D", "include_domains", "保留域名"), ("O", "include_notes", "包含备注"),
+                                       ("X", "include_raw", "包含原始输出"), ("K", "include_connections", "包含代理连接摘要")):
+                add(f"{key} {label}：{'开' if self.share_options.get(option) else '关'}")
+            add("I 补充故障现象：" + (self.share_options.get("context") or "未填写"))
+            add("上述选项可能增加可识别信息；修改后按 R 重新预览。节点代号与凭据保护仍保留。")
             if not self.share_preview:
-                add("请先按 C 完成一次检查，再按 7 生成求助内容。")
+                add("分享选项已改变，请按 R 重新生成预览。" if self.share_dirty else "请先按 C 完成一次检查，再按 7 生成求助内容。")
             else:
                 add("显示打开此页时的安全快照；R 刷新。复制不会上传，E 会重新预览最新内容。")
                 for title, body in share_sections(self.share_preview):
@@ -328,6 +344,59 @@ class TerminalUI:
                 add("传统搜索：按 S 复制，粘贴到搜索引擎；加入故障 App 名或错误码缩小结果。")
                 add("向人提问：按 P 复制，补充 App、实际操作和报错；核对脱敏后的内容再发送。")
                 add("交给 Agent：按 E 审阅并保存 ZIP，解压后先读 report.html，确认可分享，再将 ZIP 和 A 复制的交接词交给对方。")
+        elif self.page == 8:
+            runtime = sample.get("proxy_runtime") or {}
+            clients = runtime.get("clients") or []
+            add("代理状态 · G 当前选择 · V 实际连接", bold=True)
+            add("本机访问记录可能包含私密域名、规则和节点名称。请勿直接外发，分享请按 7 或 E。", "warn")
+            add("捕获时间：" + str(runtime.get("captured_at") or sample.get("timestamp") or "尚未采集"))
+            add("当前选择是配置快照；实际命中来自对应连接返回的规则和代理链。")
+            if not clients:
+                add("未取得代理运行记录。请按 C 检查；旧记录可能没有这项数据。")
+            modes = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
+            statuses = {"ok": "已读取", "partial": "部分读取", "unknown": "未取得", "unsupported": "尚未适配"}
+            for client in clients:
+                add()
+                add(f"{client.get('app', '代理软件')} · {statuses.get(client.get('status'), client.get('status') or '未取得')} · {modes.get(client.get('mode'), client.get('mode') or '模式未取得')}", bold=True)
+                if client.get("source") and self.proxy_view == "groups":
+                    add("来源：" + str(client["source"]))
+                if client.get("status") != "ok" and self.proxy_view == "groups":
+                    add(client.get("reason", ""))
+                    for error in client.get("errors") or []:
+                        add(f"{error.get('part', '')}：{error.get('reason', '')}")
+                    for instruction in client.get("manual_steps") or []:
+                        add("手动查看：" + str(instruction))
+                if self.proxy_view == "groups":
+                    groups = client.get("groups") or []
+                    add(f"策略组当前选择 · {len(groups)} 组 · 按 V 查看实际连接")
+                    for group in groups:
+                        add(f"{group.get('name') or '未命名组'} [{group.get('type') or '类型未记录'}] → {group.get('selected') or '选择未取得'}", raw=True)
+                    if not groups:
+                        add("没有可显示的策略组选择。")
+                if client.get("connections_truncated"):
+                    add(f"接口返回 {client.get('connection_count', '多条')} 个连接，本次只保存前 {len(client.get('connections') or [])} 条。", "warn")
+            if self.proxy_view == "connections":
+                records = [(client, conn) for client in clients for conn in client.get("connections") or []]
+                add()
+                if not records:
+                    add("本次快照没有实际连接记录；已结束的短连接可能未返回，不能由此确认没有访问或规则命中。")
+                else:
+                    self.connection_index = min(max(0, self.connection_index), len(records) - 1)
+                    client, conn = records[self.connection_index]
+                    add(f"实际连接 {self.connection_index + 1}/{len(records)} · [ 上一条 · ] 下一条", bold=True)
+                    for label, value in (
+                        ("来源", client.get("app")), ("目标域名", conn.get("host")),
+                        ("目标地址", conn.get("destination_ip")), ("目标端口", conn.get("destination_port")),
+                        ("网络协议", conn.get("network")), ("命中规则类型", conn.get("rule")),
+                        ("命中规则内容", conn.get("rule_payload")),
+                        ("实际代理链（接口返回顺序）", " → ".join(str(x) for x in conn.get("chains") or [])),
+                        ("连接开始时间", conn.get("start")),
+                    ):
+                        add(label + "：" + str(value or "未返回"), raw=True)
+                    add("该记录仅证明这条连接的命中结果；这里没有采集能证明所属 App 的进程信息。")
+            for limitation in runtime.get("limitations") or []:
+                add()
+                add("采集限制：" + str(limitation))
         return result
 
     def settings(self) -> list[tuple[str, str]]:
@@ -362,7 +431,10 @@ class TerminalUI:
         else:
             self.put(1, 2, activity + f" · 本次 {len(state.get('samples') or [])} 次记录", self.color("ok"))
             self.put(2, 2, "H 历史记录 · L 返回实时")
-        self.put(3, 2, "1概览 2原始 3帮助 4设置 5排查 6动态 7求助", curses.A_BOLD)
+        nav = "1概览 2原始 3帮助 4设置 5排查 6动态 7求助 8代理"
+        self.put(3, 2, nav if w >= 52 else "1概览 2原始 3帮助 4设置 5排查 6动态", curses.A_BOLD)
+        if w < 52:
+            self.put(2, 2, "H 历史 · L 实时 · 7 搜索求助 · 8 代理")
         self.put(4, 2, "─" * max(0, w - 5))
         rows = self.rows(state, max(1, w - 5))
         capacity = max(1, h - 9)
@@ -485,10 +557,9 @@ class TerminalUI:
         if not self.display_state(state).get("samples"):
             self.notice = "没有完成的检查可分享，请先按 C 检查。"
             return None
-        # Empty choices select the minimum-data profile. No raw/notes exception
-        # is exposed in this interface, and the manager freezes the snapshot.
         self.share_preview = self.manager.prepare_share(
-            session_id=self.history_id or state.get("session_id"), options={})
+            session_id=self.history_id or state.get("session_id"), options=dict(self.share_options))
+        self.share_dirty = False
         return self.share_preview
 
     def review_share(self, preview: dict[str, Any], content_key: str | None = None) -> bool:
@@ -539,6 +610,9 @@ class TerminalUI:
                 offset = len(lines)
 
     def copy_share(self, key: str, state: dict[str, Any]):
+        if self.share_dirty:
+            self.notice = "分享选项已改变，请按 R 重新生成预览后再复制。"
+            return
         field = {"s": "search_text", "p": "question_text", "a": "agent_prompt"}[key]
         preview = self.share_preview if key == "s" and self.share_preview else self.prepare_share(state)
         if not preview:
@@ -619,15 +693,37 @@ class TerminalUI:
             key = key.lower()
         if key in ("q", "\x03"):
             self.running = False
-        elif key in ("1", "2", "3", "4", "5", "6"):
+        elif key in ("1", "2", "3", "4", "5", "6", "8"):
             self.page, self.offset = int(key), 0
         elif key == "7" or (key == "r" and self.page == 7):
             self.page, self.offset = 7, 0
             self.prepare_share(state)
         elif key in ("s", "p", "a") and self.page == 7:
             self.copy_share(key, state)
+        elif key in ("d", "o", "x", "k", "i") and self.page == 7:
+            if key == "i":
+                context = self.prompt("补充故障 App、操作与错误（最多 500 字；勿填链接密钥）", self.share_options.get("context", ""))
+                if context is None:
+                    return
+                if len(context) > 500:
+                    raise ValueError("补充现象不能超过 500 字。")
+                self.share_options["context"] = context
+            else:
+                option = {"d": "include_domains", "o": "include_notes", "x": "include_raw", "k": "include_connections"}[key]
+                self.share_options[option] = not self.share_options.get(option, False)
+            self.share_preview = {}
+            self.share_dirty = True
+            self.offset = 0
+            self.notice = "分享选项已改变，旧预览已清除；按 R 重新生成，再核对并确认。"
         elif key in ("[", "]") and self.page == 5:
             self.issue_index = max(0, self.issue_index + (-1 if key == "[" else 1))
+            self.offset = 0
+        elif key in ("g", "v") and self.page == 8:
+            self.proxy_view = "groups" if key == "g" else "connections"
+            self.offset = 0
+        elif key in ("[", "]") and self.page == 8:
+            self.proxy_view = "connections"
+            self.connection_index = max(0, self.connection_index + (-1 if key == "[" else 1))
             self.offset = 0
         elif key == "/":
             query = self.prompt("查找帮助（如 DNS、代理、超时；空白显示全部）", self.help_query)
@@ -657,6 +753,9 @@ class TerminalUI:
                 self.manager.start(dict(self.options))
                 self.notice = "正在观察；按 N 可记录切换网络、代理或应用的时间。"
         elif key == "e":
+            if self.share_dirty:
+                self.notice = "分享选项已改变，请按 7 回求助页重新生成预览。"
+                return
             viewed = self.display_state(state)
             if not viewed.get("samples"):
                 self.notice = "没有完成的检查可导出，请先按 C 检查。"

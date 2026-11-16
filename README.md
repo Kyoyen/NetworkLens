@@ -5,7 +5,7 @@
 ## 直接使用
 
 - 图形版：从 [私有仓库 Releases](https://github.com/Kyoyen/NetworkLens/releases/latest) 下载 DMG，将 `网络观察.app` 拖入“应用程序”后打开。也提供 ZIP 包。**下载版内置 Python，无需安装 Python、依赖或编译工具。**
-- 终端版：在 App 的“检查”菜单选择“打开终端版”，或双击下载包里的 `网络观察-终端.command`；同样无需外部 Python。按 **C** 检查，**M** 开始/停止观察，**N** 记下现场现象，**E** 导出，**H** 查看历史、**L** 返回实时，**1–7** 切换页面，**/** 搜索帮助，**[ / ]** 切换排查问题，**S** 复制搜索词，**P/A** 预览确认后复制问题描述／Agent 提示词，**Q** 退出。
+- 终端版：在 App 的“检查”菜单选择“打开终端版”，或双击下载包里的 `网络观察-终端.command`；同样无需外部 Python。按 **C** 检查，**M** 开始/停止观察，**N** 记下现场现象，**E** 导出，**H** 查看历史、**L** 返回实时，**1–8** 切换页面（第 8 页查看代理状态），**/** 搜索帮助，**[ / ]** 切换排查问题，**S** 复制搜索词，**P/A** 预览确认后复制问题描述／Agent 提示词，**Q** 退出。
 - 源码开发：在完整源码目录中运行 `python3 -m netlens tui` 或 `python3 -m netlens gui`，仅此方式需要自行准备 Python。
 
 下载包适用于 macOS 14+，包含 Apple Silicon 和 Intel 两种架构；Apple Silicon 已实测，Intel 实机及旧版 macOS 尚未实测。当前版本为 ad-hoc 签名，**未经过 Apple Developer ID 签名与公证**。首次打开可能被 macOS 拦截，按 [Apple 的官方说明](https://support.apple.com/102445) 在“系统设置 → 隐私与安全”确认“仍要打开”；不要关闭 Gatekeeper。私有仓库附件需要登录有访问权限的 GitHub 账号。
@@ -31,7 +31,7 @@
 - HTTP 401/403/429/5xx 分别需要结合认证、访问策略、限流或服务端状态判断，不能直接等同断网。
 - 权限不足、超时、命令缺失、输出截断均显示限制；不会自动获取管理员权限或关闭 TLS 校验。
 
-初版没有读取第三方代理软件的私有配置、订阅密钥或内部连接数据库，因此**规则/全局模式、当前节点、命中规则与各 App 的内部请求路径可能仍需补充软件自身日志**。PAC 仅记录状态，不下载执行。显式代理对照只接受用户确认的本机 HTTP 或 SOCKS5h 端口，自动选一个系统本机代理；没有已知端口时跳过，不猜测端口协议。
+支持的代理软件通过本机只读接口读取模式、策略组当前选择与连接命中规则；从已知本机偏好读取控制认证仅供接口使用，不进入记录。未取得的信息明确显示原因及手动查看方法。订阅、节点服务器配置与请求内容不采集。PAC 仅记录状态，不下载执行。显式代理对照只接受用户确认的本机 HTTP 或 SOCKS5h 端口，自动选一个系统本机代理；没有已知端口时跳过，不猜测端口协议。
 
 ## 数据与分享
 
@@ -73,7 +73,7 @@ node --check netlens/web/app.js
 node tests/test_web.js
 python3 -m pip install -r macos/requirements-build.txt  # 仅构建机需要
 python3 macos/build.py       # 构建通用 App、DMG、ZIP，各子命令均有时限
-python3 macos/smoke_test.py "$HOME/Library/Caches/NetworkLensBuild/NetworkLens-0.3.0-universal2.app"
+python3 macos/smoke_test.py "$HOME/Library/Caches/NetworkLensBuild/NetworkLens-0.4.0-universal2.app"
 ```
 
 构建输出位于 `~/Library/Caches/NetworkLensBuild/`，包括 App、DMG、ZIP 和 SHA-256 校验文件。使用 `--output` 指定独立目录；已有同版本 App 时会停止，避免覆盖正在使用的文件。可用 `--arch arm64` 或 `--arch x86_64` 构建单架构版本。更新时先退出旧版再替换 App，历史数据留在用户 Library 目录。源码仓库不包含实际网络记录、导出包、临时截图或 Agent 评议原始响应；二进制通过 Release 附件分发。
@@ -85,3 +85,15 @@ python3 macos/smoke_test.py "$HOME/Library/Caches/NetworkLensBuild/NetworkLens-0
 本地 GUI 服务仅监听 `127.0.0.1` 随机端口；使用随机会话凭证、Host/Origin 校验和固定 API，不能读取任意本地文件或运行任意命令。应用内保留 TLS 验证。启动失败说明保存在数据目录的 `launcher.log`。
 
 实现参考：[curl 官方参数文档](https://curl.se/docs/manpage.html)、[Python http.server 安全说明](https://docs.python.org/3/library/http.server.html#security-considerations)。本地服务只用于此应用回环访问，不作为公网服务部署。
+
+## 代理软件状态
+
+Stash 适配读取本机控制接口的模式、策略组当前选择和连接命中规则/代理链；Clash Verge Rev 在可发现受支持的本机 HTTP 控制器时读取。接口未启用、认证不可读或版本不支持时，页面会显示具体原因和手动补充方法。工具不会开启远程访问，也不会切换节点或修改模式。
+
+策略组选择与实际连接使用的出口分别展示。连接记录仅是采集时的快照，短连接可能遗漏。连接明细可能透露访问历史，默认不随求助包分享；需要时勾选后核对预览。控制接口密钥不进入检查记录或报告。
+
+## TUI 实测
+
+第 8 页查看代理状态，G 查看策略组当前选择，V 查看实际连接规则及链。第 7 页使用 D/O/X/K 调整域名、备注、原始输出和连接明细，I 补充问题；更改后按 R 重新生成预览。
+
+2026-11-16 已在真实 macOS PTY 中完成 16 帧操作记录：真实网络/Stash采集、代理选择和命中记录、预览失效、取消无文件、确认导出、历史、窄窗恢复及退出。验证恢复了终端回显与规范输入；此项验证没有覆盖 Terminal.app 图形窗口。离线脱敏操作记录保留在本机 `.longrun/tui-real-20261116-verified/TUI实机录制.html`，该目录中的 `private-data` 不用于分享。

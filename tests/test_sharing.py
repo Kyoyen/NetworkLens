@@ -40,6 +40,30 @@ def fixture():
     ]}
 
 
+def runtime_fixture():
+    # Use the actual selective controller adapter, with synthetic private values.
+    from netlens.proxy_runtime import snapshot
+    responses = {
+        '/configs': {'mode': 'rule', 'secret': 'CONTROLLER_SECRET'},
+        '/proxies': {'proxies': {
+            'Company Strategy': {'type': 'Selector', 'now': 'Private Node HK', 'server': 'NODE_SERVER_SECRET'},
+            'Private Node HK': {'type': 'Shadowsocks', 'password': 'NODE_PASSWORD'},
+        }},
+        '/connections': {'connections': [
+            {'metadata': {'host': 'history.corp.example.com', 'destinationIP': '203.0.113.21', 'destinationPort': '443', 'network': 'tcp'},
+             'rule': 'DomainSuffix', 'rulePayload': 'corp.example.com', 'chains': ['Private Node HK', 'Company Strategy'], 'start': '2026-11-16T11:59:52+08:00'},
+            {'metadata': {'host': 'internal-console', 'destinationIP': '192.168.3.5', 'destinationPort': '8443', 'network': 'tcp'},
+             'rule': 'RuleSet', 'rulePayload': 'https://user:pass@private.example.com/secret-project?token=RULE_SECRET', 'chains': ['DIRECT'], 'start': '2026-11-16T11:59:58+08:00'},
+        ]},
+    }
+    client = snapshot('Stash', 'http://127.0.0.1:9090', 'CONTROLLER_SECRET', lambda endpoint, secret, path: responses[path])
+    data = fixture()
+    data['samples'][0]['proxy_runtime'] = {'captured_at': '2026-11-16T12:00:00+08:00', 'clients': [client,
+        {'app': 'Clash Verge Rev', 'status': 'unknown', 'mode': '', 'groups': [], 'connections': [], 'reason': '控制地址未取得', 'manual_steps': ['打开软件核对模式。']}],
+        'limitations': ['仅代表采集瞬间可见连接。']}
+    return data
+
+
 class ShareTests(unittest.TestCase):
     def archive(self, data, options=None):
         with tempfile.TemporaryDirectory() as folder:
@@ -187,6 +211,92 @@ class ShareTests(unittest.TestCase):
         self.assertNotIn('<code></code>', files['report.html'])
         self.assertNotIn('<pre>\n</pre>', files['report.html'])
         self.assertIn('HTTP 200 · curl 结束码 28', files['report.html'])
+
+    def test_proxy_runtime_default_excludes_connection_history(self):
+        files = self.archive(runtime_fixture(), {'include_domains': True})
+        all_text = '\n'.join(files.values())
+        for private in ('history.corp.example.com', 'internal-console', '203.0.113.21', 'Company Strategy', 'Private Node HK', 'CONTROLLER_SECRET', 'NODE_PASSWORD', 'NODE_SERVER_SECRET', '11:59:52'):
+            self.assertNotIn(private, all_text)
+        client = json.loads(files['evidence.json'])['samples'][0]['proxy_runtime']['clients'][0]
+        self.assertNotIn('connections', client)
+        self.assertEqual(client['mode'], 'rule')
+        self.assertEqual(client['connection_summary']['rule_types'], {'DomainSuffix': 1, 'RuleSet': 1})
+        self.assertIn('Stash：规则模式', files['问题描述.txt'])
+        self.assertIn('Clash Verge Rev：模式未取得；连接信息未取得', files['问题描述.txt'])
+        self.assertIn('mode=rule', files['搜索关键词.txt'])
+        self.assertIn('DomainSuffix', files['搜索关键词.txt'])
+        self.assertIn('连接', files['分享内容说明.json'])
+
+    def test_proxy_connection_opt_in_preserves_aliases_and_sanitizes(self):
+        data = runtime_fixture()
+        for domains in (False, True):
+            options = {'include_connections': True, 'include_domains': domains}
+            preview = share_preview(data, options)
+            files = self.archive(data, options)
+            self.assertEqual(files['问题描述.txt'], preview['question_text'])
+            self.assertIn(files['evidence.json'], preview['preview_text'])
+            client = json.loads(files['evidence.json'])['samples'][0]['proxy_runtime']['clients'][0]
+            group, connection = client['groups'][0], client['connections'][0]
+            self.assertEqual(connection['chains'], [group['selected'], group['name']])
+            self.assertEqual(client['connections'][1]['chains'], ['DIRECT'])
+            self.assertTrue(client['connections_included'])
+            all_text = '\n'.join(files.values())
+            for private in ('203.0.113.21', '192.168.3.5', 'Company Strategy', 'Private Node HK', 'CONTROLLER_SECRET', 'RULE_SECRET', 'secret-project', 'user:pass'):
+                self.assertNotIn(private, all_text)
+            self.assertEqual('history.corp.example.com' in all_text, domains)
+            self.assertEqual('internal-console' in all_text, domains)
+            self.assertIn('可能来自其他 App', ' '.join(preview['privacy']['warnings']))
+
+    def test_proxy_partial_connections_and_truncation_are_explicit(self):
+        data = runtime_fixture()
+        client = data['samples'][0]['proxy_runtime']['clients'][0]
+        client.update(status='partial', errors=[{'part': 'connections', 'reason': '读取超时'}], connections=[])
+        preview = share_preview(data)
+        self.assertIn('连接信息未取得', preview['question_text'])
+        self.assertNotIn('保存了 0 条可见连接', preview['question_text'])
+        client.update(status='ok', errors=[], connections_truncated=True, connection_count=200)
+        self.assertIn('已截断，接口返回总数 200', share_preview(data)['question_text'])
+        with self.assertRaises(ValueError):
+            share_preview(data, {'include_connections': 'false'})
+
+    def test_probe_cumulative_timings_and_remote_address_survive(self):
+        data = fixture()
+        timings = {'dns_ms': 4.1, 'connect_ms': 14.2, 'tls_ms': 52.3, 'ttfb_ms': 142.8}
+        data['samples'][0]['probes'][0].update(timings, remote_ip='203.0.113.77')
+        files = self.archive(data)
+        probe = json.loads(files['evidence.json'])['samples'][0]['probes'][0]
+        for key, value in timings.items():
+            self.assertEqual(probe[key], value)
+        self.assertNotEqual(probe['remote_ip'], '203.0.113.77')
+        self.assertNotIn('203.0.113.77', '\n'.join(files.values()))
+        self.assertIn('累计', files['交给Agent.md'])
+        self.assertIn('不能相加', files['交给Agent.md'])
+
+    def test_known_proxy_app_name_survives_same_named_vpn_service(self):
+        data = runtime_fixture()
+        data['samples'][0]['fingerprint']['系统 VPN 服务'].append({'name': 'Stash', 'status': 'Connected'})
+        preview = share_preview(data)
+        files = self.archive(data)
+        shared = json.loads(files['evidence.json'])['samples'][0]
+        self.assertEqual(shared['proxy_runtime']['clients'][0]['app'], 'Stash')
+        self.assertNotEqual(shared['fingerprint']['系统 VPN 服务'][-1]['name'], 'Stash')
+        self.assertIn('Stash：规则模式', preview['question_text'])
+        self.assertIn('Stash：规则模式', files['交给Agent.md'])
+
+    def test_question_uses_compact_proxy_summary_and_report_keeps_groups(self):
+        data = runtime_fixture()
+        client = data['samples'][0]['proxy_runtime']['clients'][0]
+        client['groups'] = [{'name': 'Group ' + str(i), 'selected': 'Node ' + str(i), 'type': 'Selector'} for i in range(8)]
+        client['reason'] = '已读取当前模式、策略组选择及连接快照。'
+        data['samples'][0]['proxy_runtime']['clients'][1]['reason'] = '控制地址未取得。可能仅运行辅助服务。'
+        files = self.archive(data)
+        self.assertIn('8 个策略组（选择详情见资料）', files['问题描述.txt'])
+        self.assertNotIn('策略或节点-', files['问题描述.txt'])
+        self.assertNotIn('。。', files['问题描述.txt'])
+        self.assertNotIn('可能仅运行辅助服务', files['问题描述.txt'])
+        self.assertIn('策略组选择：', files['求助报告.md'])
+        shared = json.loads(files['evidence.json'])['samples'][0]['proxy_runtime']['clients'][0]
+        self.assertEqual(len(shared['groups']), 8)
 
 
 if __name__ == '__main__':

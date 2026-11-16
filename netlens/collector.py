@@ -196,7 +196,7 @@ def classify_probe(code, http_code, stderr=''):
 def probe(target, proxy='', route='no_explicit_proxy'):
     label = '未额外指定代理' if not proxy else '指定本机代理 ' + proxy
     env = {k: v for k, v in os.environ.items() if k.lower() not in PROXY_KEYS}
-    args = ['/usr/bin/curl', '--disable', '--silent', '--show-error', '--output', '/dev/null', '--connect-timeout', '3', '--max-time', '6', '--max-filesize', '1048576', '--proto', '=http,https', '--noproxy', '' if proxy else '*', '--proxy', proxy, '--write-out', '%{http_code}\t%{time_total}\t%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{remote_ip}', '--url', target]
+    args = ['/usr/bin/curl', '--disable', '--silent', '--show-error', '--output', '/dev/null', '--connect-timeout', '3', '--max-time', '6', '--max-filesize', '1048576', '--proto', '=http,https', '--noproxy', '' if proxy else '*', '--proxy', proxy, '--write-out', '%{http_code}\t%{time_total}\t%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{remote_ip}\t%{time_starttransfer}', '--url', target]
     ev = run_command(('probe_' + route + '_' + target, label + ' → ' + target, args), timeout=6.5, env=env)
     parts = ev['output'].strip().split('\t')
     http_code, latency = 0, None
@@ -207,6 +207,11 @@ def probe(target, proxy='', route='no_explicit_proxy'):
         timings = {name: round(float(parts[i]) * 1000) for i, name in [(2, 'dns_ms'), (3, 'connect_ms'), (4, 'tls_ms')]}
     except (ValueError, IndexError):
         pass
+    if len(parts) > 5:
+        timings['remote_ip'] = parts[5][:80]
+    if len(parts) > 6:
+        try: timings['ttfb_ms'] = round(float(parts[6]) * 1000)
+        except ValueError: pass
     status, detail = classify_probe(ev['returncode'], http_code, ev['error'])
     return {'target': target, 'route': route, 'label': label, 'status': status, 'http_code': http_code, 'latency_ms': latency, 'detail': detail, 'returncode': ev['returncode'], 'transfer_complete': ev['returncode'] == 0, 'limits': {'connect_seconds': 3, 'total_seconds': 6, 'max_bytes': 1048576, 'follow_redirects': False}, **timings}, ev
 
@@ -322,6 +327,10 @@ def collect(targets=None, extra_proxy='', include_logs=False):
     sample = {'timestamp': timestamp, 'duration_ms': round((time.monotonic() - started) * 1000), 'facts': facts, 'probes': probes, 'findings': findings, 'evidence': evidence,
             'fingerprint': {'系统代理': fields, 'IPv4 默认路由': route4, 'IPv6 默认路由': route6, 'DNS 解析器': dns_servers, '目标系统解析': lookup_results, '系统 VPN 服务': vpn_services, '隧道接口': tunnel_interfaces, '接口连接状态': interface_states, '可见代理进程': sorted(set(process_names)), 'TCP 监听地址': sorted(set(listener_lines)), '本进程代理变量': env_values, '探测状态': {p['target'] + '|' + p['route']: str(p['http_code']) + ':' + p['status'] + ':' + str(p.get('returncode', '')) for p in probes}}}
 
+    from .proxy_runtime import collect_proxy_runtime
+    sample['proxy_runtime'] = collect_proxy_runtime()
+    sample['fingerprint']['代理软件模式与策略组'] = [{'app': c['app'], 'status': c['status'], 'mode': c.get('mode', ''), 'groups': sorted(c.get('groups', []), key=lambda g: g['name'])} for c in sample['proxy_runtime']['clients']]
+    sample['duration_ms'] = round((time.monotonic() - started) * 1000)
     from .diagnosis import assess
     sample['assessment'] = assess(sample)
     sample['summary'] = {key: sample['assessment'][key] for key in ('title', 'level')}
