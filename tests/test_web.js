@@ -45,6 +45,13 @@ assert(!source.includes('issueSearchTerms'),'issue cards must not copy raw domai
 vm.runInContext(section('  function runtimeMatches(', '  function renderProxyRuntime(')+section('  function safeProbeText(', '  async function copyToolText(')+section('  function evidenceCategory(', '  function renderFindings('),sandbox);
 assert(sandbox.runtimeMatches({host:'private.example',chains:['Proxy','Node A']},'node a'));
 assert(!sandbox.runtimeMatches({host:'private.example',chains:['DIRECT']},'node a'));
+assert.equal(sandbox.connectionDisplay({status:'unknown',reason:'接口未响应'},0,'').title,'实际连接 · 未取得');
+assert.equal(sandbox.connectionDisplay({status:'unknown',reason:'接口未响应'},0,'example').empty,'接口未响应');
+assert.equal(sandbox.connectionDisplay({errors:[{part:'connections',reason:'认证失败'}]},0,'').empty,'认证失败');
+assert.equal(sandbox.connectionDisplay({connection_count:0},0,'').title,'实际连接 · 0 条');
+assert.match(sandbox.connectionDisplay({connection_count:5},0,'example').empty,/没有匹配/);
+assert.equal(sandbox.connectionDisplay({connection_count:5},2,'example').title,'实际连接 · 2 条匹配');
+
 const safe=sandbox.safeProbeText({target:'https://private.example/',remote_ip:'10.0.0.1',detail:'secret=very-private',http_code:403,returncode:28,dns_ms:12,ttfb_ms:30,latency_ms:120,route:'explicit_proxy'});
 assert.match(safe,/HTTP 403/);assert.match(safe,/curl 28/);assert.match(safe,/首字节 30ms/);assert(!/private|10\.0\.0\.1|secret/.test(safe));
 assert(!/999|Infinity/.test(sandbox.safeProbeText({http_code:999,returncode:999,dns_ms:Infinity})));

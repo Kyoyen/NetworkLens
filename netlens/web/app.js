@@ -182,6 +182,10 @@
   }
   function runtimeMatches(item,query){return !query||Object.values(item||{}).flat().join(' ').toLowerCase().includes(query.toLowerCase());}
   function runtimeMode(mode){return {rule:'规则模式 · Rule',global:'全局模式 · Global',direct:'直连模式 · Direct',script:'脚本模式 · Script'}[mode]||'模式未取得';}
+  function connectionDisplay(client,count,query){
+    if(!Number.isFinite(client.connection_count)){const reason=(client.errors||[]).find(e=>e.part==='connections')?.reason||client.reason||'未读取到代理连接接口，请按下方步骤在代理软件中手动核对。';return {title:'实际连接 · 未取得',empty:reason,acquired:false};}
+    return {title:`实际连接 · ${count} 条${query?'匹配':''}`,empty:query?'没有匹配的连接。可清除筛选，或在代理软件中复现故障后再次检查。':'接口快照没有返回连接。短连接可能已结束，空列表不能证明没有命中规则。',acquired:true};
+  }
   function renderProxyRuntime(runtime){
     const root=$('runtime-clients'),clients=list(runtime?.clients),query=$('runtime-search').value.trim(),kind=$('runtime-kind').value;root.replaceChildren();$('runtime-time').textContent=runtime?.captured_at?`快照 ${time(runtime.captured_at)}`:'本次未采集';
     if(!clients.length){root.append(empty(runtime?'未检测到已适配的代理控制接口。可在“Mac 网络设置”核对系统代理和 VPN；使用其他代理软件时，请到软件内查看模式、策略组和连接记录。':'这次记录没有代理运行快照。重新检查可尝试读取已适配软件的本机控制接口。'));return;}
@@ -193,8 +197,8 @@
         if(groups.length){const grid=el('div','runtime-group-list');groups.forEach(g=>{const row=el('div');row.append(el('strong','',g.name||'未命名策略组'),el('span','',`→ ${g.selected||'未取得选择'}`),el('small','',g.type||''));grid.append(row);});details.append(grid);}else details.append(empty(query?'没有匹配的策略组。':'没有取得策略组选择；请按下方步骤在代理软件中查看。'));block.append(details);
       }
       if(kind!=='groups'){
-        const connections=list(client.connections).filter(c=>runtimeMatches({...c,app:client.app},query)),head=el('div','section-heading');head.append(el('h3','',`实际连接 · ${connections.length} 条${query?'匹配':''}`),el('span','',client.connections_truncated?`只保留前 128 / ${client.connection_count} 条`:''));block.append(head);
-        if(connections.length){const wrap=el('div','runtime-table-scroll'),table=el('table','runtime-table'),thead=el('thead'),tr=el('tr');['连接目标','命中规则','实际代理链','连接开始'].forEach(label=>tr.append(el('th','',label)));thead.append(tr);table.append(thead);const body=el('tbody');connections.forEach(c=>{const row=el('tr'),target=el('td');target.append(el('strong','',c.host||c.destination_ip||'未取得目标'),el('small','',`${c.destination_ip||'IP 未取得'}${c.destination_port?':'+c.destination_port:''} · ${c.network||'协议未取得'}`));row.append(target,el('td','',`${c.rule||'未取得规则'}${c.rule_payload?' · '+c.rule_payload:''}`),el('td','',list(c.chains).join(' → ')||'未取得代理链'),el('td','',c.start?time(c.start):'未取得'));body.append(row);});table.append(body);wrap.append(table);block.append(wrap);}else block.append(empty(query?'没有匹配的连接。可清除筛选，或在代理软件中复现故障后再次检查。':'接口快照没有返回连接。短连接可能已结束，空列表不能证明没有命中规则。'));
+        const connections=list(client.connections).filter(c=>runtimeMatches({...c,app:client.app},query)),head=el('div','section-heading'),display=connectionDisplay(client,connections.length,query);head.append(el('h3','',display.title),el('span','',client.connections_truncated?`只保留前 128 / ${client.connection_count} 条`:''));block.append(head);
+        if(display.acquired&&connections.length){const wrap=el('div','runtime-table-scroll'),table=el('table','runtime-table'),thead=el('thead'),tr=el('tr');['连接目标','命中规则','实际代理链','连接开始'].forEach(label=>tr.append(el('th','',label)));thead.append(tr);table.append(thead);const body=el('tbody');connections.forEach(c=>{const row=el('tr'),target=el('td');target.append(el('strong','',c.host||c.destination_ip||'未取得目标'),el('small','',`${c.destination_ip||'IP 未取得'}${c.destination_port?':'+c.destination_port:''} · ${c.network||'协议未取得'}`));row.append(target,el('td','',`${c.rule||'未取得规则'}${c.rule_payload?' · '+c.rule_payload:''}`),el('td','',list(c.chains).join(' → ')||'未取得代理链'),el('td','',c.start?time(c.start):'未取得'));body.append(row);});table.append(body);wrap.append(table);block.append(wrap);}else block.append(empty(display.empty));
       }
       if(list(client.manual_steps).length){const d=el('details','runtime-manual'),sum=el('summary','',`在 ${client.app||'代理软件'} 中手动核对`),steps=el('ol');list(client.manual_steps).forEach(step=>steps.append(el('li','',step)));d.append(sum,steps);block.append(d);}root.append(block);
     });
