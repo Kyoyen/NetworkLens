@@ -1,0 +1,22 @@
+# Python and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Built applications and OS metadata
+dist/
+build/
+*.app/
+.DS_Store
+
+# Machine-local reviews, runtime logs, and diagnostics
+.longrun/
+.oil-ui/
+.antigravity-review/
+sessions/
+exports/
+*.jsonl
+*.log
+.env
+.env.*

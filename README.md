@@ -1,0 +1,73 @@
+# 网络观察 · Network Lens
+
+在网络不稳定时检查故障、保存网络状态和日志的本地工具。Mac 图形窗口与终端界面使用同一套只读采集模块，不依赖 Agent、AI 服务、在线字体或第三方 Python 包。
+
+## 直接使用
+
+- 图形版：构建完成后双击 `网络观察.app`，构建方法见下方“运行与开发”。也可运行 `python3 -m netlens gui` 使用浏览器界面。
+- 终端版：在完整源码目录中双击 `网络观察-终端.command`，或运行 `python3 -m netlens tui`。按 **C** 检查，**M** 开始/停止观察，**N** 记下现场现象，**E** 导出，**H** 查看历史、**L** 返回实时，**1–6** 切换页面，**/** 搜索帮助，**[ / ]** 切换排查问题，**Q** 退出。
+- 软件出现故障时，可以从项目目录运行：`python3 -m netlens tui` 或 `python3 -m netlens collect`。
+
+第一次使用先确认首页列出的网站，再点击“开始检查”。结果页按“已观察到什么、意味着什么、具体怎么做、怎样判断结果”给出建议。页面不要求先导出才能排查。进入“持续观察”页后选择 15/30/60 秒的采样间隔和 5/10/30/60 分钟的观察时长，正常使用发生故障的 App，在异常或切换网络时添加备注，然后停止观察并导出求助包。当前已发出的检查会在自身时限内结束。
+
+“检查记录”提供可搜索的时间列表，显示检查类型、次数、最后一次结果及本段需查看的检查次数；选择一条后可查看该时段并导出。帮助页支持标题、正文和常见说法搜索、分类筛选与清除搜索；⌘F 在帮助页查找，记录页使用 ⌘F 查找记录；其他页面按 ⌘F 查找当前记录的原始信息。搜索记录也会匹配备注和早期故障。问题卡提供可复制的搜索关键词，包含相关域名、专业术语与实际错误码。全部帮助保存在本机，断网也能查看。
+
+## 它记录什么
+
+系统 HTTP/HTTPS/SOCKS/PAC 代理配置、工具进程继承的代理环境变量、系统 VPN 服务、物理/隧道接口与地址、IPv4/IPv6 路由、系统 DNS 与逐域名解析、可见代理进程及 TCP 监听端口、网站请求的 DNS/TCP/TLS/HTTP 时间与错误。可选采集最近五分钟的 `configd`、`mDNSResponder`、`neagent`、`nesessionmanager` 系统日志。
+
+每轮比较接口地址、代理、DNS、路由、VPN 状态、监听地址和探测状态，记录首次观察到变化的时间。支持人工备注、历史查看、独立 Markdown/HTML 报告及 ZIP 求助包。HTML 报告没有外部资源，在手机或另一台电脑上也可离线打开。
+
+## 怎样理解结果
+
+每个网站使用独立 curl GET 请求，不带浏览器登录状态，不自动跟随跳转；连接时限 3 秒、总时限 6 秒、页面接收上限 1 MiB。HTTP 200 配合 curl 28，表示已收到成功状态码，但网页内容未在工具时限内下载完；达到 1 MiB 上限属于工具限制。3xx 只验证最初地址，最终页面未检查。
+
+- 网站检查通过只覆盖本轮所选网址和请求，不能证明 App 登录、上传、长连接等业务功能正常。
+- “未额外指定代理”会明确清除 curl 的代理环境和用户配置，但仍受系统 TUN/VPN、按进程代理和路由影响。
+- 系统代理关闭与 Stash/VPN 已连接可以一起出现。`utun` 是隧道线索，具体流量还受更细的路由与应用设置影响。
+- `198.18.0.0/15` 地址可能来自代理 Fake-IP。系统解析查到地址也可能来自缓存。
+- HTTP 401/403/429/5xx 分别需要结合认证、访问策略、限流或服务端状态判断，不能直接等同断网。
+- 权限不足、超时、命令缺失、输出截断均显示限制；不会自动获取管理员权限或关闭 TLS 校验。
+
+初版没有读取第三方代理软件的私有配置、订阅密钥或内部连接数据库，因此**规则/全局模式、当前节点、命中规则与各 App 的内部请求路径可能仍需补充软件自身日志**。PAC 仅记录状态，不下载执行。显式代理对照只接受用户确认的本机 HTTP 或 SOCKS5h 端口，自动选一个系统本机代理；没有已知端口时跳过，不猜测端口协议。
+
+## 数据与分享
+
+数据目录：`~/Library/Application Support/NetworkLens/`。每次完成检查立刻写入 `sessions/*.jsonl`；`exports/` 保存报告。文件夹权限为当前用户可访问。没有自动上传和自动清理。
+
+本地原始记录保留排障所需的地址、接口和域名，采集阶段先清理 URL 参数和常见凭据。导出时进一步将 IP、MAC、UUID、邮箱和用户目录改成一致代号，保留同一地址在不同采样中的对应关系。**自动脱敏无法保证自由文本完全匿名；分享前检查公司域名、设备名称和备注内容。** 不要把浏览器登录链接、订阅地址或密码填入目标。
+
+ZIP 包包含：`report.html`、`求助报告.md`、全量采样 `evidence.json`、`先读我.txt`。Markdown 的原始命令证据仅展示最后一轮，完整历史证据在 JSON 中。
+
+工具关闭、电脑睡眠或采样间隔内可能存在观察空档。退出会停止安排新检查，已有采样仍可从历史中读取；极端崩溃时跳过不完整的最后一条 JSON 行并提示。它不是后台常驻服务；需要观察时保持工具运行。
+
+## 运行与开发
+
+源码需要 macOS 与 Python 3.10+，使用 Python 标准库和系统网络命令，无第三方 Python 依赖。本轮已在 Apple Silicon Mac、Python 3.13 上验证。原生 App 构建另需 Xcode Command Line Tools（提供 Swift 编译器）；前端回归测试需 Node.js。
+
+App 壳使用系统 Cocoa/WebKit，构建时记录 Python 路径，未内置 Python 运行环境。换一台 Mac 应重新克隆源码并构建；不要直接复制旧 App 或本机缓存。离线 HTML 报告不需要 Python。
+
+```sh
+git clone https://github.com/Kyoyen/NetworkLens.git
+cd NetworkLens
+python3 --version          # 需要 3.10 或以上
+python3 -m netlens gui       # 浏览器备用界面
+python3 -m netlens tui       # 终端界面
+python3 -m netlens collect   # 一次检查并导出 ZIP
+python3 -m netlens collect --target https://www.apple.com/ --proxy http://127.0.0.1:7890
+python3 -m netlens export --session 记录编号 --format html
+python3 -B -m unittest discover -s tests -v
+node --check netlens/web/app.js
+node tests/test_web.js
+python3 macos/build.py       # 重建独立窗口 App，需要 Swift 编译器，最多 300 秒
+```
+
+构建输出为 `~/Library/Caches/NetworkLensBuild/网络观察.app`。可直接打开验证，再用 Finder 复制到 `~/Applications`；若已有旧版，先退出旧版应用。仓库不包含构建后的 App、实际网络记录、导出包、临时截图或 Agent 评议原始响应。
+
+当前设置仅本次打开期间有效。旧记录中的原始变化日志保留当时文字，新采集的变化使用当前说明格式。
+
+目录：`collector.py` 只读采集；`diagnosis.py` 基于证据解释与排查步骤；`manager.py` 调度/历史落盘；`report.py` 脱敏/导出；`server.py` 回环接口；`tui.py` 终端；`web/` 图形界面；`macos/` App 壳与构建。所有脚本均不执行 shell 拼接命令。
+
+本地 GUI 服务仅监听 `127.0.0.1` 随机端口；使用随机会话凭证、Host/Origin 校验和固定 API，不能读取任意本地文件或运行任意命令。应用内保留 TLS 验证。启动失败说明保存在数据目录的 `launcher.log`。
+
+实现参考：[curl 官方参数文档](https://curl.se/docs/manpage.html)、[Python http.server 安全说明](https://docs.python.org/3/library/http.server.html#security-considerations)。本地服务只用于此应用回环访问，不作为公网服务部署。

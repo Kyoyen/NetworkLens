@@ -1,0 +1,329 @@
+"""Read-only macOS evidence collector. Standard library only; no shell execution."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlsplit, urlunsplit
+
+DEFAULT_TARGETS = ['https://www.apple.com/', 'https://www.baidu.com/', 'https://chatgpt.com/']
+PROXY_KEYS = {'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'}
+MAX_OUTPUT = 24000
+
+
+def clean_text(text):
+    text = str(text).replace(str(Path.home()), '~')
+    text = re.sub(r'(https?://|socks5h?://)[^\s/@]+@', r'\1[凭据已移除]@', text, flags=re.I)
+    text = re.sub(r'(?<![\w/])[^\s/@:]+:[^\s/@]+@(?=[A-Za-z0-9.\[])', '[凭据已移除]@', text)
+    text = re.sub(r'(?i)(authorization|proxy-authorization|cookie|set-cookie|password|passwd|access_token|refresh_token|token|api[_-]?key|client_secret|secret)([\"\']?\s*[:=]\s*)[^\n,;]+', r'\1\2[已移除]', text)
+    # Strip URL query and fragment; do not retain login or signed-link parameters.
+    text = re.sub(r'(https?://[^\s?#<>]+)[?#][^\s<>]*', r'\1[参数已移除]', text)
+    return ''.join(c for c in text if c in '\n\t' or (ord(c) >= 32 and ord(c) != 127))
+
+
+def validate_targets(targets=None):
+    targets = DEFAULT_TARGETS if targets is None else targets
+    if not isinstance(targets, (list, tuple)) or not 1 <= len(targets) <= 3:
+        raise ValueError('请输入 1–3 个检测地址。')
+    result = []
+    for value in targets:
+        if not isinstance(value, str) or len(value) > 512 or any(c.isspace() for c in value):
+            raise ValueError('检测地址格式无效；请使用完整的 http:// 或 https:// 地址。')
+        try:
+            p = urlsplit(value)
+            port = p.port
+        except ValueError as exc:
+            raise ValueError('检测地址的主机或端口格式不正确。') from exc
+        if p.scheme not in ('http', 'https') or not p.hostname or p.username is not None or p.password is not None or p.query or p.fragment:
+            raise ValueError('检测地址只接受 HTTP/HTTPS 主机和路径，请移除账号、密码、问号后的参数和 # 片段。')
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError('端口应在 1–65535 之间。')
+        if not re.fullmatch(r'[A-Za-z0-9.\-:\[\]]+', p.netloc):
+            raise ValueError('主机请使用英文域名或 IP 地址；国际化域名请先转换为 punycode。')
+        result.append(urlunsplit((p.scheme, p.netloc, p.path or '/', '', '')))
+    return list(dict.fromkeys(result))
+
+
+def validate_target(value):
+    """Validate and normalize one URL for the manager/UI contract."""
+    return validate_targets([value])[0]
+
+
+def validate_proxy(value):
+    if not value:
+        return ''
+    if not isinstance(value, str) or len(value) > 200 or any(c.isspace() for c in value):
+        raise ValueError('代理格式无效。')
+    try:
+        p = urlsplit(value)
+        port = p.port
+        local = p.hostname == 'localhost' or ipaddress.ip_address(p.hostname or '').is_loopback
+    except ValueError as exc:
+        raise ValueError('代理地址、主机或端口格式无效。') from exc
+    if p.scheme not in ('http', 'socks5h') or not local or not port or p.username is not None or p.password is not None or p.path not in ('', '/') or p.query or p.fragment:
+        raise ValueError('代理只接受本机地址，例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891，且不能包含账号或密码。')
+    return urlunsplit((p.scheme, p.netloc, '', '', ''))
+
+
+def run_command(item, timeout=5, env=None):
+    """Bounded runtime and bounded returned evidence, including partial timeout output."""
+    key, label, args = item
+    start = time.monotonic()
+    status, code, error = 'ok', None, ''
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            completed = subprocess.run(args, stdout=out, stderr=err, timeout=timeout, env=env, stdin=subprocess.DEVNULL, check=False)
+            code = completed.returncode
+            if code:
+                status = 'unknown'
+        except subprocess.TimeoutExpired:
+            status, error = 'unknown', f'命令超过 {timeout:g} 秒，已停止；可能有部分输出。'
+        except (OSError, ValueError) as exc:
+            status, error = 'unknown', f'无法运行：{type(exc).__name__}: {exc}'
+        out.seek(0, 2)
+        size = out.tell()
+        if key == 'processes':
+            # Inspect the entire ps stream before bounding the retained matches.
+            # Taking its tail first can silently hide a long-running VPN process.
+            names = (b'stash', b'clash', b'surge', b'proxifier', b'sing-box', b'shadow', b'v2ray', b'xray', b'tailscale', b'wireguard', b'warp')
+            out.seek(0)
+            retained = bytearray()
+            truncated = False
+            for line in out:
+                if any(name in line.lower() for name in names):
+                    room = MAX_OUTPUT - len(retained)
+                    retained.extend(line[:room])
+                    truncated = truncated or len(line) > room
+            output = retained.decode('utf-8', errors='replace')
+            if truncated:
+                status = 'unknown'
+                output += '\n[匹配的代理进程输出超过上限，仅保留前 24000 字节]'
+            if not output:
+                output = '未在已读取进程中匹配到常见代理/VPN 名称；这不能排除其他代理。'
+        else:
+            out.seek(max(0, size - MAX_OUTPUT))
+            output = out.read(MAX_OUTPUT).decode('utf-8', errors='replace')
+            if size > MAX_OUTPUT:
+                status = 'unknown'
+                output = f'[输出共 {size} 字节，仅保留末尾 {MAX_OUTPUT} 字节；结果不完整]\n' + output
+        err.seek(0)
+        error = '\n'.join(filter(None, [error, err.read(4000).decode('utf-8', errors='replace')]))
+    if error and status == 'ok' and not output.strip():
+        status = 'unknown'
+    if key == 'system_logs':
+        lines = output.splitlines()
+        if len(lines) > 200:
+            output = '[仅保留末尾 200 行]\n' + '\n'.join(lines[-200:])
+    return {'id': key, 'label': label, 'command': clean_text(' '.join(args)), 'status': status,
+            'output': clean_text(output), 'error': clean_text(error), 'duration_ms': round((time.monotonic() - start) * 1000), 'returncode': code}
+
+
+def parse_proxy(text):
+    fields = {}
+    for line in text.splitlines():
+        m = re.match(r'\s*(\w+)\s*:\s*(.*?)\s*$', line)
+        if m:
+            fields[m[1]] = m[2]
+    return fields
+
+
+def parse_route(text):
+    return {m.group(1): m.group(2).strip() for m in re.finditer(r'^\s*(interface|gateway|destination|mask):\s*(.+)$', text, re.M)}
+
+
+def parse_dns_lookup(text):
+    addresses = []
+    for raw in re.findall(r'^\s*(?:ip_address|ipv6_address)\s*:\s*(\S+)', text, re.M):
+        try:
+            address = str(ipaddress.ip_address(raw))
+        except ValueError:
+            continue
+        if address not in addresses:
+            addresses.append(address)
+    return addresses
+
+
+def parse_vpn_services(text):
+    services = []
+    for line in text.splitlines():
+        match = re.match(r'^\s*\*?\s*\(([^)]+)\)\s+[^\n]*?"([^"\n]+)"', line)
+        if match:
+            services.append({'name': match.group(2), 'status': match.group(1).strip()})
+    return services
+
+
+def proxy_from_system(fields):
+    candidates, omitted = [], []
+    for prefix, protocol in [('HTTPS', 'http'), ('HTTP', 'http'), ('SOCKS', 'socks5h')]:
+        if fields.get(prefix + 'Enable') != '1':
+            continue
+        host, port = fields.get(prefix + 'Proxy', ''), fields.get(prefix + 'Port', '')
+        host = '[' + host + ']' if ':' in host and not host.startswith('[') else host
+        value = f'{protocol}://{host}:{port}'
+        try:
+            validated = validate_proxy(value)
+            if validated not in candidates:
+                candidates.append(validated)
+        except ValueError:
+            omitted.append(prefix)
+    return candidates, omitted
+
+
+def classify_probe(code, http_code, stderr=''):
+    if http_code:
+        if code == 63:
+            return 'warn', f'收到 HTTP {http_code}；网页内容达到工具的下载上限 1 MiB（约 1 MB），检查已停止。请在浏览器打开该网址确认页面能否使用。'
+        if code == 28:
+            return 'warn', f'收到 HTTP {http_code}；网页内容未在工具设定的 6 秒内下载完（curl 28）。请在浏览器打开同一网址，确认是否也一直加载。'
+        if code != 0:
+            return 'warn', f'收到 HTTP {http_code}，但网页内容下载失败（curl {code}）。原始信息中保留了错误原文。'
+        if http_code >= 400:
+            return 'warn', f'收到 HTTP {http_code}：这是 HTTP 错误状态码。请查看检查结果中的对应说明，并在浏览器打开同一网址阅读具体报错。'
+        if 300 <= http_code < 400:
+            return 'warn', f'收到 HTTP {http_code} 重定向状态码；网站要求访问另一个网址。工具没有访问新网址，请在浏览器打开原网址查看最终页面。'
+        return 'ok', f'请求完成，HTTP {http_code}。本次结果仅覆盖该网址；登录、上传等功能需在对应应用中验证。'
+    reasons = {5: '无法解析代理主机', 6: '无法解析目标域名', 7: '无法建立 TCP 连接', 28: '请求在时限内未完成', 35: 'TLS 握手失败', 60: '证书校验失败', 56: '接收数据失败', 52: '连接建立后未收到 HTTP 响应', 97: '代理握手失败'}
+    return 'error' if code is not None else 'unknown', reasons.get(code, '未获得 HTTP 响应；请查看原始证据确认失败阶段') + f'（curl {code if code is not None else "未完成"}）。' + (' ' + clean_text(stderr).strip()[:500] if stderr else '')
+
+
+def probe(target, proxy='', route='no_explicit_proxy'):
+    label = '未额外指定代理' if not proxy else '指定本机代理 ' + proxy
+    env = {k: v for k, v in os.environ.items() if k.lower() not in PROXY_KEYS}
+    args = ['/usr/bin/curl', '--disable', '--silent', '--show-error', '--output', '/dev/null', '--connect-timeout', '3', '--max-time', '6', '--max-filesize', '1048576', '--proto', '=http,https', '--noproxy', '' if proxy else '*', '--proxy', proxy, '--write-out', '%{http_code}\t%{time_total}\t%{time_namelookup}\t%{time_connect}\t%{time_appconnect}\t%{remote_ip}', '--url', target]
+    ev = run_command(('probe_' + route + '_' + target, label + ' → ' + target, args), timeout=6.5, env=env)
+    parts = ev['output'].strip().split('\t')
+    http_code, latency = 0, None
+    timings = {}
+    try:
+        http_code = int(parts[0])
+        latency = round(float(parts[1]) * 1000)
+        timings = {name: round(float(parts[i]) * 1000) for i, name in [(2, 'dns_ms'), (3, 'connect_ms'), (4, 'tls_ms')]}
+    except (ValueError, IndexError):
+        pass
+    status, detail = classify_probe(ev['returncode'], http_code, ev['error'])
+    return {'target': target, 'route': route, 'label': label, 'status': status, 'http_code': http_code, 'latency_ms': latency, 'detail': detail, 'returncode': ev['returncode'], 'transfer_complete': ev['returncode'] == 0, 'limits': {'connect_seconds': 3, 'total_seconds': 6, 'max_bytes': 1048576, 'follow_redirects': False}, **timings}, ev
+
+
+def collect(targets=None, extra_proxy='', include_logs=False):
+    targets, extra_proxy = validate_targets(targets), validate_proxy(extra_proxy)
+    started = time.monotonic()
+    timestamp = datetime.now().astimezone().isoformat(timespec='seconds')
+    commands = [
+        ('proxy', '系统代理配置', ['/usr/sbin/scutil', '--proxy']),
+        ('dns', '系统 DNS 解析器', ['/usr/sbin/scutil', '--dns']),
+        ('nwi', '系统网络可达性与接口', ['/usr/sbin/scutil', '--nwi']),
+        ('interfaces', '网络接口与地址', ['/sbin/ifconfig']),
+        ('route4', 'IPv4 默认路由', ['/sbin/route', '-n', 'get', 'default']),
+        ('route6', 'IPv6 默认路由', ['/sbin/route', '-n', 'get', '-inet6', 'default']),
+        ('routes', '路由表', ['/usr/sbin/netstat', '-rn']),
+        ('hardware', '硬件端口映射', ['/usr/sbin/networksetup', '-listallhardwareports']),
+        ('services', '网络服务顺序', ['/usr/sbin/networksetup', '-listnetworkserviceorder']),
+        ('vpn', '系统 VPN 连接列表', ['/usr/sbin/scutil', '--nc', 'list']),
+        ('processes', '可见代理与 VPN 进程（仅名称）', ['/bin/ps', '-axo', 'pid=,comm=']),
+        ('listeners', '当前用户可见 TCP 监听端口', ['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcn']),
+    ]
+    if include_logs:
+        commands.append(('system_logs', '最近 5 分钟系统网络日志', ['/usr/bin/log', 'show', '--last', '5m', '--style', 'compact', '--predicate', 'process == "configd" OR process == "mDNSResponder" OR process == "neagent" OR process == "nesessionmanager"']))
+    lookup_hosts = list(dict.fromkeys(urlsplit(target).hostname for target in targets))
+    for host in lookup_hosts:
+        commands.append(('dns_lookup_' + host, '系统域名解析：' + host, ['/usr/bin/dscacheutil', '-q', 'host', '-a', 'name', host]))
+    with ThreadPoolExecutor(max_workers=18) as pool:
+        evidence = list(pool.map(lambda item: run_command(item, timeout=3 if item[0].startswith('dns_lookup_') else 5), commands))
+    by_id = {e['id']: e for e in evidence}
+    env_values = {k: clean_text(v) for k, v in os.environ.items() if k.lower() in PROXY_KEYS}
+    evidence.append({'id': 'environment', 'label': '本工具进程继承的代理环境变量', 'command': '读取当前进程 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY 及小写形式', 'status': 'ok', 'output': json.dumps(env_values, ensure_ascii=False, indent=2), 'error': '', 'duration_ms': 0})
+    fields = parse_proxy(by_id['proxy']['output'])
+    route4 = parse_route(by_id['route4']['output'])
+    route6 = parse_route(by_id['route6']['output'])
+    dns_servers = re.findall(r'nameserver\[\d+\]\s*:\s*(\S+)', by_id['dns']['output'])
+    dns_servers = list(dict.fromkeys(dns_servers))
+    lookup_results = {host: parse_dns_lookup(by_id['dns_lookup_' + host]['output']) for host in lookup_hosts}
+    vpn_services = parse_vpn_services(by_id['vpn']['output'])
+    tunnel_interfaces = re.findall(r'^(utun\d+|tun\d+|tap\d+):', by_id['interfaces']['output'], re.M)
+    main_interface = route4.get('interface', '')
+    proxy_candidates, omitted = proxy_from_system(fields)
+    # At most one explicit proxy keeps a sweep bounded and the comparison readable.
+    explicit_proxy = extra_proxy or (proxy_candidates[0] if proxy_candidates else '')
+    jobs = [(target, '', 'no_explicit_proxy') for target in targets]
+    if explicit_proxy:
+        jobs += [(target, explicit_proxy, 'explicit_proxy') for target in targets]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda args: probe(*args), jobs))
+    probes = [r[0] for r in results]
+    for result in probes:
+        is_proxy = result.get('route') == 'explicit_proxy'
+        result['proxy_source'] = ('manual' if extra_proxy else 'system') if is_proxy else 'none'
+        result['proxy_address'] = explicit_proxy if is_proxy else ''
+        if is_proxy:
+            result['label'] = '通过本机代理（' + ('手动填写' if extra_proxy else '系统设置') + '）' + explicit_proxy
+    evidence.extend(r[1] for r in results)
+    facts = []
+    def fact(key, label, value, level, explanation):
+        facts.append({'id': key, 'label': label, 'value': value, 'level': level, 'explanation': explanation})
+    enabled = [name for name in ('HTTP', 'HTTPS', 'SOCKS') if fields.get(name + 'Enable') == '1']
+    pac = fields.get('ProxyAutoConfigEnable') == '1' or fields.get('ProxyAutoDiscoveryEnable') == '1'
+    fact('system_proxy', '系统代理', '、'.join(enabled) + (' / 自动代理 PAC' if pac else '') if enabled or pac else '未启用 HTTP / HTTPS / SOCKS' if by_id['proxy']['status'] == 'ok' else '未能读取', 'unknown' if by_id['proxy']['status'] != 'ok' or pac else 'ok', '系统代理让支持它的 App 通过代理服务器联网。部分 App 使用自己的代理设置；VPN/TUN 也可能继续转发网络流量。请在出问题的 App 和代理软件中分别核对设置。PAC 是自动选择代理的规则，本工具未执行这些规则。')
+    fact('default_route', '默认路由接口', main_interface or '未获得 IPv4 默认路由', 'warn' if not main_interface else 'ok', '默认路由规定普通 IPv4 连接使用哪个网络接口。en0 等通常是网卡接口，utun 等是 VPN/TUN 虚拟接口。特定网站或 App 还可能使用单独的路由规则。')
+    fact('tunnel', '隧道接口', (main_interface + '（默认路由）') if main_interface.startswith(('utun', 'tun', 'tap')) else (f'发现 {len(tunnel_interfaces)} 个隧道接口' if tunnel_interfaces else '未发现常见隧道接口'), 'ok' if main_interface.startswith(('utun', 'tun', 'tap')) else 'unknown', 'utun 是 macOS 的虚拟网络接口，VPN 或代理软件的 TUN 模式可能使用它。看到 utun 只能确认接口存在；要确认哪个 App 正在使用它，请查看 VPN 或代理软件的连接日志。')
+    fact('dns', 'DNS 解析器', '、'.join(dns_servers) or '未获得', 'ok' if dns_servers else 'unknown', 'DNS 把域名转换为地址。此处列出 macOS 配置的 DNS 服务器。浏览器或代理软件可能另有 DNS 设置，查询结果可能不同。')
+    for host in lookup_hosts:
+        addresses = lookup_results[host]
+        item = by_id['dns_lookup_' + host]
+        complete = item['status'] == 'ok'
+        fact('dns_lookup_' + host, '系统解析 · ' + host, '、'.join(addresses) if addresses else '本次未获得地址', 'ok' if addresses and complete else 'unknown', 'DNS 解析是把网址中的域名转换为 IP 地址。此处使用 macOS 的查询结果，也可能读到以前保存的缓存。代理软件可能返回 Fake-IP（虚拟 IP），例如 198.18.x.x。若一个域名查询失败，先核对拼写，再比较其他网站。' + (' 本次查询未完成，请在「原始信息」查看具体错误。' if not complete else ''))
+    vpn_labels = {'Connected': '已连接', 'Disconnected': '未连接', 'Connecting': '连接中', 'Disconnecting': '断开中', 'Invalid': '无效'}
+    vpn_display = '；'.join(service['name'] + ' · ' + vpn_labels.get(service['status'], service['status']) for service in vpn_services)
+    fact('vpn_services', '系统 VPN 服务', vpn_display or ('未列出已注册服务' if by_id['vpn']['status'] == 'ok' else '未能读取'), 'ok' if by_id['vpn']['status'] == 'ok' else 'unknown', '这里列出 macOS 登记的 VPN 及连接状态。要查看代理软件的规则/全局模式、所选节点和网站使用的规则，请打开该软件；这些设置不会完整显示在系统 VPN 列表里。')
+    fact('ipv6', 'IPv6 默认路由', route6.get('interface', '未获得'), 'ok' if route6.get('interface') else 'info' if by_id['route6'].get('returncode') == 0 or 'not in table' in by_id['route6'].get('error', '').lower() else 'unknown', '没有 IPv6 默认路由在 IPv4 网络中可能是正常情况，不能单独判定断网。')
+    fact('environment', '终端代理变量', f'发现 {len(env_values)} 项' if env_values else '未设置终端代理变量', 'info' if not env_values else 'ok', 'HTTP_PROXY、HTTPS_PROXY 等环境变量可让终端程序使用代理。这里显示本工具启动时读到的变量；从 Finder 和终端启动可能不同。其他 App 是否使用代理，需要查看各自的设置。')
+    process_lines = by_id['processes']['output'].splitlines()
+    process_names = [Path(line.strip().split(maxsplit=1)[-1]).name for line in process_lines if re.match(r'^\s*\d+\s+', line)]
+    fact('proxy_apps', '可见代理 / VPN 进程', '、'.join(dict.fromkeys(process_names)) or '未匹配到常见名称', 'unknown', '这里按进程名称查找正在运行的常见代理/VPN 程序。请打开对应软件确认是否已连接，并查看所选节点、规则/全局模式和连接日志。')
+    listener_lines = [line[1:] for line in by_id['listeners']['output'].splitlines() if line.startswith('n')]
+    fact('listeners', 'TCP 监听端口', f'{len(listener_lines)} 个地址 / 端口', 'ok' if by_id['listeners']['status'] == 'ok' else 'unknown', '监听端口表示某个程序正在等待连接。这里列出的程序可能是代理，也可能是其他服务；请在代理软件设置中确认它实际使用的 HTTP 或 SOCKS 端口，再填入检查设置。')
+    fact('proxy_test', '指定本机代理测试', explicit_proxy or '未指定本机代理', 'ok' if explicit_proxy else 'info', '若系统设置中有受支持的本机代理，工具会通过它再次访问相同网址。也可在「检查设置」填入代理软件显示的本机地址。远程代理、需要账号密码的代理及 PAC 自动规则不会自动测试。')
+    interface_states, current_interface = {}, ''
+    for line in by_id['interfaces']['output'].splitlines():
+        match = re.match(r'^([A-Za-z0-9]+):', line)
+        if match:
+            current_interface = match.group(1)
+            interface_states[current_interface] = []
+        elif current_interface and re.match(r'^\s*(status:|inet |inet6 )', line):
+            interface_states[current_interface].append(line.strip())
+    findings = []
+    def finding(title, level, evidence_text, explanation, next_step, search):
+        findings.append({'title': title, 'level': level, 'evidence': evidence_text, 'explanation': explanation, 'next_step': next_step, 'search': search})
+    if main_interface.startswith(('utun', 'tun', 'tap')):
+        finding('默认路由经过 VPN / TUN 隧道', 'info', 'IPv4 默认路由接口：' + main_interface, 'VPN/TUN 可以在系统代理开关关闭时继续接管网络。本工具无法仅凭接口名称确认具体代理程序、规则模式或出口节点。', '保留当前状态，查看正在运行的 VPN/代理应用中 TUN、增强模式和连接日志；把本报告一起提供给协助者。', 'macOS utun 默认路由 系统代理关闭 TUN 排查')
+    if pac:
+        finding('已启用自动代理（PAC），尚未测试具体规则', 'unknown', '系统启用了 PAC 或自动发现。', 'PAC 是自动选择代理的规则，同一个规则文件可以为不同网站选择不同代理。本工具读取了启用状态，未下载或运行规则文件。', '在系统网络设置或代理应用中查看自动代理来源；分享前检查 URL 中是否含私人参数。', 'macOS PAC 自动代理 不同网站 代理规则')
+    if omitted:
+        finding('部分系统代理未进行主动测试', 'unknown', '、'.join(omitted), '这些代理不是受支持的本机无凭据端口。系统配置已记录，主动测试已跳过。', '先确认代理服务器地址、协议和认证要求，不要把密码写入求助报告。', 'macOS 系统代理 HTTP SOCKS 认证 排查')
+    for target in targets:
+        group = [p for p in probes if p['target'] == target]
+        if len(group) == 2 and group[0]['http_code'] == 0 and group[1]['http_code'] > 0:
+            finding('指定本机代理后收到 HTTP 响应，未指定代理时失败', 'warn', target, '同一网址在指定代理后可以连接。请检查出问题的 App 是否也使用该代理。标为「未指定代理」的测试仍可能经过系统 VPN/TUN。', '在发生故障的应用中检查代理支持和日志；本轮对照不能证明该应用自身已经恢复。', '应用不走系统代理 curl proxy 成功 应用超时')
+    failed = [p for p in probes if p['status'] == 'error']
+    restricted = [p for p in probes if p['http_code'] >= 400]
+    if failed:
+        finding('部分网站测试失败，未收到 HTTP 响应', 'error', '；'.join(p['target'] + ' / ' + p['label'] + '：' + p['detail'][:140] for p in failed), 'DNS、TCP、TLS、代理握手或超时都可能导致此结果。单个目标失败不能证明整台电脑断网。', '在浏览器打开本项列出的网址，再打开另一个常用网站。若只有一个打不开，核对该网址和代理规则；若都打不开，查看 Mac 的 Wi-Fi 或有线网络是否已连接。', 'macOS curl DNS TCP TLS timeout 排查')
+    if restricted:
+        finding('部分网站返回 HTTP 错误状态码', 'warn', '；'.join(p['target'] + ' HTTP ' + str(p['http_code']) for p in restricted), 'HTTP 401/403 可能涉及登录、访问策略或挑战；429 表示频率限制；5xx 可能是服务端或中间代理错误。它们都说明本次拿到了 HTTP 响应。', '结合目标页面和应用错误判断，避免只因状态码就更改 DNS 或关闭 TLS 校验。', 'HTTP 401 403 429 5xx 网络可达 应用失败')
+    unknown_evidence = [e for e in evidence if e['status'] != 'ok' and e['id'] not in ('route6',) and not e['id'].startswith('probe_')]
+    if unknown_evidence:
+        finding('有本地信息未能完整读取', 'unknown', '、'.join(e['label'] for e in unknown_evidence), '权限、命令超时或系统版本差异可能限制采集。未读到的内容保留为未知，不补猜测结果。', '打开原始检查信息，找到上方列出的项目并查看错误原文。图形界面点击「原始信息」；终端界面按 2。', 'macOS 网络诊断 permission denied scutil lsof')
+    sample = {'timestamp': timestamp, 'duration_ms': round((time.monotonic() - started) * 1000), 'facts': facts, 'probes': probes, 'findings': findings, 'evidence': evidence,
+            'fingerprint': {'系统代理': fields, 'IPv4 默认路由': route4, 'IPv6 默认路由': route6, 'DNS 解析器': dns_servers, '目标系统解析': lookup_results, '系统 VPN 服务': vpn_services, '隧道接口': tunnel_interfaces, '接口连接状态': interface_states, '可见代理进程': sorted(set(process_names)), 'TCP 监听地址': sorted(set(listener_lines)), '本进程代理变量': env_values, '探测状态': {p['target'] + '|' + p['route']: str(p['http_code']) + ':' + p['status'] + ':' + str(p.get('returncode', '')) for p in probes}}}
+
+    from .diagnosis import assess
+    sample['assessment'] = assess(sample)
+    sample['summary'] = {key: sample['assessment'][key] for key in ('title', 'level')}
+    sample['summary']['detail'] = sample['assessment']['explanation']
+    return sample

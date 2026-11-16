@@ -1,0 +1,450 @@
+'use strict';
+(() => {
+  const $ = id => document.getElementById(id);
+  const token = decodeURIComponent(location.hash.replace(/^#(?:token=)?/, ''));
+  let state = {samples: [], events: [], sessions: []}, history = null, selectedSession = '', selectedSample = -1;
+  let pending = false, pollTimer, toastTimer, lastRenderKey = '', quitting = false, refreshing = null, sessionRequest = 0, currentView = 'overview', helpCategory = '全部', lastSessionsKey = '';
+  const levelText = {ok:'已完成', warn:'需查看', error:'失败', unknown:'未确认', timeout:'超时', unavailable:'未取得', info:'信息'};
+  const statusLevel = v => ['ok','warn','error'].includes(v) ? v : 'unknown';
+  const stringify = v => typeof v === 'string' ? v : (v == null ? '—' : JSON.stringify(v, null, 2));
+  const list = value => Array.isArray(value) ? value : [];
+  function el(tag, cls, text) {const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n;}
+  const iconPaths={
+    history:'<rect x="4" y="5" width="16" height="16" rx="2"/><path d="M8 3v4m8-4v4M4 10h16M8 14h3m-3 3h7"/>',
+    search:'<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
+    globe:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',
+    overview:'<rect x="3" y="4" width="18" height="15" rx="2"/><path d="M6 12h3l2-4 3 8 2-4h2"/>',
+    timeline:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3 2"/>',
+    evidence:'<path d="M6 3.5h8l4 4V21H6z"/><path d="M14 3.5V8h4M9 12h6M9 16h6"/>',
+    guide:'<circle cx="12" cy="12" r="8.5"/><path d="M9.5 9a2.5 2.5 0 0 1 5 .2c0 1.8-2.5 1.9-2.5 3.7M12 16.8h.01"/>',
+    collect:'<path d="M20 8a8.5 8.5 0 1 0 .2 7M20 3.5V8h-4.5"/>',
+    observe:'<path d="m8 4 12 8-12 8z"/>',
+    stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
+    settings:'<path d="M4 6h16M4 12h16M4 18h16"/><rect x="7" y="3.5" width="3" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="9.5" width="3" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="8" y="15.5" width="3" height="5" rx="1" fill="currentColor" stroke="none"/>',
+    export:'<path d="M12 15V3m-4 4 4-4 4 4M7 10H4v11h16V10h-3"/>',
+    chevron:'<path d="m9 5 7 7-7 7"/>'
+  };
+  function icon(name){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('class','icon');svg.setAttribute('aria-hidden','true');svg.innerHTML=iconPaths[name]||iconPaths.chevron;return svg;}
+  function notifyNative(){
+    if(window.netlensNative)document.documentElement.classList.add('native');
+    try{window.webkit?.messageHandlers?.netlens?.postMessage({busy:!!(state.busy||pending),monitoring:!!state.monitoring,view:currentView,hasSamples:list(data()?.samples).length>0,modal:!!document.querySelector('dialog[open]'),contextTitle:selectedSession&&currentView==='overview'?'历史检查':''});}catch(_){}
+  }
+  function showDialog(id){if(id==='export-dialog'){$('export-status').textContent='';$('export-status').classList.add('hidden');}if(!$(id).open)$(id).showModal();notifyNative();}
+  function closeDialog(id){$(id).close();notifyNative();}
+  function empty(text) {return el('p','empty',text);}
+  function time(ts, full=false) {if(!ts)return '—';const d=new Date(ts);return Number.isNaN(d.getTime())?String(ts):d.toLocaleString('zh-CN',full?{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}:{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});}
+  function toast(message) {$('toast').textContent=message;$('toast').classList.remove('hidden');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.add('hidden'),4200);}
+  function error(message) {$('error-banner').textContent=stringify(message);$('error-banner').classList.toggle('hidden',!message);}
+  async function api(path,body,asBlob=false) {
+    const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),45000);
+    try {
+      const response=await fetch(path,{method:body===undefined?'GET':'POST',headers:{'X-Netlens-Token':token,...(body!==undefined?{'Content-Type':'application/json'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{}),cache:'no-store',signal:abort.signal});
+      if(!response.ok){let text;try{const result=await response.json();text=result?.error||result?.message||`请求失败（${response.status}）`;}catch(_){text=`本地工具返回错误（${response.status}）。`;}throw new Error(stringify(text));}
+      return asBlob?await response.blob():await response.json();
+    } catch(e) {if(e.name==='AbortError')throw new Error('本地工具 45 秒内未响应，请检查它是否仍在运行。');throw e;} finally {clearTimeout(timer);}
+  }
+  function data(){return selectedSession?(history||{samples:[],events:[]}):state;}
+  function sample(){const samples=list(data()?.samples);return samples.length?samples[selectedSample>=0&&selectedSample<samples.length?selectedSample:samples.length-1]:null;}
+  function validateSettings(input){
+    const targets=String(input.targets||'').split(/\n/).map(x=>x.trim()).filter(Boolean);
+    const fail=(field,message)=>{const e=new Error(message);e.field=field;throw e;};
+    if(!targets.length||targets.length>3)fail('targets','请填写 1–3 个网站地址，每行一个。');
+    targets.forEach(value=>{let u;try{u=new URL(value);}catch(_){fail('targets',`网站地址无法识别：${value}。请填写完整的 https:// 网址。`);}
+      const authority=value.match(/^https?:\/\/([^/]+)/i)?.[1];
+      if(value.length>512||/\s/.test(value)||!authority||!/^[A-Za-z0-9.\-:\[\]]+$/.test(authority)||!['http:','https:'].includes(u.protocol)||!u.hostname||u.username||u.password||u.search||u.hash||u.port==='0')fail('targets','网址须使用 http:// 或 https:// 和英文域名／IP 地址，请移除账号、空格、? 参数及 # 片段。');});
+    const proxy=String(input.extra_proxy||'').trim();
+    if(proxy){let u;try{u=new URL(proxy);}catch(_){fail('extra-proxy','本机代理地址无法识别，例如 http://127.0.0.1:7890。');}
+      const rawHost=proxy.match(/^[a-z0-9]+:\/\/(\[[^\]]+\]|[^:/?#]+):/i)?.[1]||'',host=rawHost.toLowerCase().replace(/^\[|\]$/g,''),ipv4=host.split('.'),local=host==='localhost'||host==='::1'||(ipv4.length===4&&ipv4[0]==='127'&&ipv4.every(v=>/^(0|[1-9]\d*)$/.test(v)&&Number(v)<=255)),port=proxy.match(/:(\d+)\/?$/)?.[1];
+      if(proxy.length>200||/\s/.test(proxy)||!['http:','socks5h:'].includes(u.protocol)||!local||!port||Number(port)<1||Number(port)>65535||u.username||u.password||!['','/'].includes(u.pathname)||u.search||u.hash)fail('extra-proxy','请填写本机 HTTP 或 SOCKS5H 地址，例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891；须有端口，不能含账号或密码。');
+    }
+    return {...input,targets,extra_proxy:proxy};
+  }
+  function options(){return validateSettings({targets:$('targets').value,extra_proxy:$('extra-proxy').value,include_logs:$('include-logs').checked,interval:Number($('interval').value),duration:Number($('duration').value)});}
+  function validateSettingsDialog(){['targets','extra-proxy'].forEach(id=>$(id).removeAttribute('aria-invalid'));try{options();$('settings-error').classList.add('hidden');return true;}catch(e){$('settings-error').textContent=e.message;$('settings-error').classList.remove('hidden');if(e.field){$(e.field).setAttribute('aria-invalid','true');$(e.field).focus();}return false;}}
+  const viewTitles={overview:'当前检查',timeline:'持续观察',history:'检查记录',evidence:'原始信息',guide:'帮助与排查'};
+  function view(name){if(!viewTitles[name])return;currentView=name;document.querySelectorAll('.view').forEach(n=>n.classList.toggle('hidden',n.id!==`view-${name}`));document.querySelectorAll('.nav').forEach(n=>{const active=n.dataset.view===name;n.classList.toggle('active',active);if(active)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});renderWorkspaceContext();notifyNative();}
+  function renderWorkspaceContext(){
+    $('workspace-label').textContent=selectedSession&&currentView==='overview'?'历史检查':viewTitles[currentView];
+    let context='';
+    if(currentView==='guide')context='搜索本地帮助与排查方法';
+    else if(currentView==='history')context='按时间回看检查与观察';
+    else if(selectedSession){const current=sample();context=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录';}
+    else if(currentView==='evidence')context=sample()?`采集于 ${time(sample().timestamp,true)}`:'查看系统命令和原始输出';
+    else if(currentView==='timeline')context=state.monitoring?'正在记录网络变化':'自动重复检查并保存每次结果';
+    else context=state.monitoring?'正在持续观察':'检查本机配置和网站访问';
+    $('workspace-context').textContent=context;
+  }
+  function targetHosts(targets){return [...new Set(list(targets).map(t=>{try{return new URL(t).host;}catch(_){return t;}}))];}
+  function renderTargetScope(){const targets=$('targets').value.split(/\n/).map(x=>x.trim()).filter(Boolean);$('target-list').replaceChildren(...targetHosts(targets).map(host=>el('span','target-chip',host)));}
+  function renderControls(){
+    const busy=pending||state.busy,current=sample(),hasSamples=!!current,live=!selectedSession,running=live&&!!state.monitoring;
+    const assessment=current?.assessment,observed=list(data()?.events).some(e=>e.title==='开始观察'),finished=observed&&!running,settling=live&&state.busy&&!state.monitoring&&observed;
+    $('collect').disabled=busy||!!state.monitoring;
+    $('collect-label').textContent=busy&&live?'正在检查…':selectedSession?'检查现在':hasSamples?'再次检查':'开始检查';
+    $('collect').classList.add('primary');$('collect').classList.toggle('is-busy',!!(busy&&live));
+    $('next-action').classList.toggle('hidden',!running&&!(hasSamples&&assessment?.next_action==='observe'));
+    $('next-action').classList.remove('primary');
+    $('next-action').textContent=running?'查看观察进度':'持续观察';
+    $('next-action').dataset.action='timeline';
+    $('next-action').disabled=pending;
+    $('settings-toggle').disabled=busy||!!state.monitoring;$('scope-settings').disabled=busy||!!state.monitoring;
+    $('observe-settings').disabled=busy||!!state.monitoring||!!selectedSession;
+    $('monitor').classList.toggle('hidden',running||!!selectedSession);$('monitor').disabled=busy||!!state.monitoring;$('monitor').classList.toggle('primary',!finished);
+    $('monitor').textContent=`${finished?'重新':'开始'}观察 ${Number($('duration').value)/60} 分钟`;
+    $('stop').classList.toggle('hidden',!running);$('stop').disabled=pending;
+    ['interval','duration','timeline-interval','timeline-duration'].forEach(id=>$(id).disabled=busy||!!state.monitoring||!!selectedSession);
+    $('observation-setup').classList.toggle('hidden',!!selectedSession);
+    $('observe-progress').classList.toggle('hidden',!running&&!settling);
+    $('observation-progress').value=running?Math.min(100,Math.max(0,100*(1-Number(state.remaining||0)/Number(state.duration||600)))):100;
+    $('observation-status').textContent=running?`还剩 ${Math.floor(Number(state.remaining||0)/60)} 分 ${Number(state.remaining||0)%60} 秒 · ${state.busy?'正在检查':'等待下一次检查'}`:'正在完成最后一次检查，结果随后保存。';
+    $('observe-title').textContent=selectedSession?'这段时间的检查结果':running?'正在记录网络变化':settling?'正在完成最后一次检查':finished?'这段观察已经完成':'定时检查网络，记录连接变化';
+    $('observe-guidance').textContent=selectedSession?'查看当时的网站连接结果、网络设置变化和故障备注。':running?'继续使用出现问题的 App。遇到断连、卡顿或恢复时，在下方保存备注，注明 App 名称和具体操作。':settling?'已停止后续检查。最后一轮完成后，记录会自动保存。':finished?'点击“查看最近一次结果”阅读排查步骤；下方按时间列出了网络设置变化和故障备注。':'按设定间隔自动检查相同网址。使用出现问题的 App，在断连、卡顿或恢复时保存一条备注。';
+    $('observation-finish').classList.toggle('hidden',!hasSamples||running||!!state.busy);
+    $('note-form').classList.toggle('hidden',!live||(!hasSamples&&!running));$('note').disabled=!live;$('note-form').querySelector('button').disabled=!live||pending;
+    $('observation-results').classList.toggle('hidden',!hasSamples&&!list(data()?.events).length);
+    ['export-zip','export-html','export-md','copy-summary','export-toggle','workspace-export'].forEach(id=>$(id).disabled=!hasSamples);
+    $('workspace-export').classList.toggle('hidden',!hasSamples);$('monitor-dot').classList.toggle('hidden',!state.monitoring);
+    $('progress-track').classList.toggle('hidden',!state.busy);
+    $('run-description').textContent=running?`持续观察中，每 ${state.interval||30} 秒检查一次。`:state.busy&&live?'正在读取 Mac 网络设置并访问所填网址，通常约 20 秒完成。':'';
+    $('history-banner').classList.toggle('hidden',!selectedSession||currentView==='history'||currentView==='guide');
+    $('history-context').textContent=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录。';$('return-live').textContent=state.monitoring?'查看实时观察':'回到实时检查';$('background-observation').classList.toggle('hidden',!state.monitoring||currentView==='timeline'&&live);$('background-observation-text').textContent=`后台正在观察，每 ${state.interval||30} 秒检查一次。`;const samples=list(data()?.samples),older=selectedSample>=0&&selectedSample<samples.length-1;$('sample-context').classList.toggle('hidden',!older);$('sample-position').textContent=older?`正在查看第 ${selectedSample+1} / ${samples.length} 次结果`:'';$('observation-summary').textContent=`共完成 ${samples.length} 次检查，其中 ${samples.filter(s=>['warn','error'].includes(s.assessment?.level||s.summary?.level)).length} 次需查看。`;
+    $('overview-nav-label').textContent='当前检查';
+    $('export-scope').textContent=selectedSession?'包含所选历史记录的全部检查、变化与备注。':'包含当前整段记录的全部检查、变化与备注。';
+    $('overview-results').classList.toggle('hidden',!hasSamples);$('check-scope').classList.toggle('hidden',hasSamples);$('hero-art').classList.toggle('hidden',hasSamples);
+    $('result-hero').className=`result-summary ${hasSamples?'has-result '+statusLevel(assessment?.level||current?.summary?.level):'welcome'}`;
+    $('overview-title').textContent=assessment?.title||current?.summary?.title||(state.busy&&live?'正在检查这台电脑':selectedSession?'这段记录没有完成的检查':'检查这台 Mac 的网络连接');
+    $('overview-detail').textContent=assessment?.explanation||(current?'下方列出了网站的 HTTP 状态码、下载结果和 Mac 网络设置。请按排查步骤核对出现错误的项目。':'读取这台 Mac 的网络设置，访问下方网址，再根据具体错误给出排查步骤。');
+    $('journey-label').classList.toggle('hidden',hasSamples);
+    renderWorkspaceContext();
+    notifyNative();
+  }
+  function renderSessions(){
+    const sessions=list(state.sessions),query=$('history-search').value.trim().toLowerCase();
+    $('records-badge').textContent=sessions.length||'';$('history-clear').classList.toggle('hidden',!query);
+    const key=JSON.stringify([query,selectedSession,state.session_id,sessions]);if(key===lastSessionsKey)return;lastSessionsKey=key;
+    const items=sessions.filter(s=>[s.started,s.ended,time(s.started,true),s.headline,s.summary?.title,s.search_text,...list(s.targets),s.kind==='observation'?'持续观察':'手动检查'].join(' ').toLowerCase().includes(query));
+    $('history-count').textContent=query?`找到 ${items.length} 段记录`:`${sessions.length} 段记录`;
+    const root=$('records-list'),focusedId=root.contains(document.activeElement)?document.activeElement.closest('.record-row')?.dataset.recordId:null;root.replaceChildren();
+    if(!items.length){root.append(empty(query?'没有匹配的记录。试试日期、网站名或检查结果中的词。':'完成一次检查后，记录会自动保存在这里。'));return;}
+    items.forEach(s=>{const button=el('button',`record-row${selectedSession===s.id?' selected':''}`),date=el('div','record-date'),body=el('div','record-body'),tail=el('div','record-tail');date.append(icon(s.kind==='observation'?'timeline':'overview'),el('strong','',time(s.started,true)));body.append(el('strong','',`最后一次：${s.headline||s.summary?.title||'结果未记录'}`),el('span','',targetHosts(s.targets).join(' · ')||'查看该时段的网站连接结果与网络设置'));tail.append(el('span','record-kind',s.kind==='observation'?'持续观察':'手动检查'),el('span',`record-state ${statusLevel(s.summary?.level)}`,levelText[s.summary?.level]||'未确认'),el('span','',`${s.count||0} 次检查${s.attention_count?` · ${s.attention_count} 次需查看`:''}`),icon('chevron'));button.append(date,body,tail);button.dataset.recordId=s.id;button.setAttribute('aria-label',`${time(s.started,true)}，${s.kind==='observation'?'持续观察':'手动检查'}，${s.count||0} 次检查，${s.headline||s.summary?.title||'查看记录'}`);button.addEventListener('click',async()=>{if(await loadSession(s.id===state.session_id?'':s.id)){view(s.kind==='observation'?'timeline':'overview');renderControls();}});root.append(button);if(s.id===focusedId)button.focus({preventScroll:true});});
+  }
+  function openHelp(query=''){helpCategory='全部';$('help-search').value=query;renderHelp();view('guide');renderControls();$('help-search').focus();}
+  function websiteLink(target,label,cls='website-link'){
+    try{const url=new URL(target);if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.search||url.hash)return null;const a=el('a',cls,label||url.host);a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';a.title=`在浏览器打开 ${url.host}`;return a;}catch(_){return null;}
+  }
+  function probeOutcome(p,current){
+    const code=Number.isFinite(p.returncode)?p.returncode:list(current?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`)?.returncode,http=Number(p.http_code)||0;
+    if(!http)return ({5:'代理域名解析失败',6:'DNS 解析失败',7:'TCP 连接失败',28:'6 秒内未收到 HTTP 响应',35:'TLS 连接失败',60:'TLS 证书校验失败',97:'代理连接失败',52:'未收到 HTTP 响应',56:'网络连接中断'}[code]||'未取得 HTTP 状态码');
+    if(http===401)return 'HTTP 401 · 需要登录';if(http===403)return 'HTTP 403 · 拒绝访问';if(http===407)return 'HTTP 407 · 代理要求认证';if(http===429)return 'HTTP 429 · 请求次数过多';if(http>=500)return `HTTP ${http} · 服务器错误`;if(http>=400)return `HTTP ${http} · 请求失败`;
+    if(code===28)return `HTTP ${http} · 下载超时`;if(code===63)return `HTTP ${http} · 达到 1 MiB 限额`;if(code!=null&&code!==0)return `HTTP ${http} · 下载中断`;if(http>=300)return `HTTP ${http} · 网页跳转`;if(code==null)return `HTTP ${http} · 下载状态未记录`;return `HTTP ${http} · 下载完成`;
+  }
+  function renderHeroTargets(current){
+    const root=$('hero-targets');root.replaceChildren();root.classList.toggle('hidden',!current);if(!current)return;
+    const groups=new Map();list(current.probes).forEach(p=>{if(!groups.has(p.target))groups.set(p.target,[]);groups.get(p.target).push(p);});
+    groups.forEach((probes,target)=>{const labels=[...new Set(probes.map(p=>probeOutcome(p,current)))],label=labels.length>1?'两种代理设置的结果不同':labels[0],level=probes.every(p=>p.status==='ok')?'ok':probes.every(p=>!p.http_code)?'error':'warn',host=targetHosts([target])[0];const link=websiteLink(target,undefined,`hero-target ${level}`);if(!link)return;link.replaceChildren(el('span','target-status-dot'),el('strong','',host),el('span','target-status-text',label),el('span','external-arrow','↗'));link.setAttribute('aria-label',`在浏览器打开 ${host}，本次检查：${label}`);root.append(link);});
+  }
+  function issueTargetLinks(issue,current){
+    if(issue.id==='app_check')return null;
+    const observed=String(issue.observed||''),targets=list(issue.targets).length?issue.targets:list(current?.probes).filter(p=>observed.includes(targetHosts([p.target])[0])).map(p=>p.target),links=el('div','step-links');
+    [...new Set(targets)].forEach(target=>{const link=websiteLink(target,`打开 ${targetHosts([target])[0]} ↗`);if(link)links.append(link);});return links.childElementCount?links:null;
+  }
+  function issueSearchTerms(issue,current){
+    if(typeof issue.search_terms==='string'&&issue.search_terms.trim())return issue.search_terms.trim();
+    const targets=list(issue.targets),observed=String(issue.observed||''),probes=list(current?.probes).filter(p=>targets.includes(p.target)||observed.includes(targetHosts([p.target])[0]));
+    const terms=['macOS',issue.help_query];
+    probes.forEach(p=>{terms.push(targetHosts([p.target])[0]);if(Number(p.http_code))terms.push(`HTTP ${Number(p.http_code)}`);const code=Number.isFinite(p.returncode)?p.returncode:list(current?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`)?.returncode;if(Number.isFinite(code)&&code!==0)terms.push(`curl ${code}`);});
+    return [...new Set(terms.filter(Boolean))].join(' ');
+  }
+  async function copySearchTerms(text,button){
+    let copied=false;
+    if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);copied=true;}catch(_){}}
+    if(!copied){const area=el('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';document.body.append(area);area.focus();area.select();try{copied=document.execCommand('copy');}finally{area.remove();button.focus();}}
+    toast(copied?'搜索关键词已复制，可粘贴到搜索引擎或提问内容中。':'复制未成功，请选中搜索关键词，按 ⌘C 复制。');
+  }
+  function renderAssessment(current){
+    const assessment=current?.assessment,root=$('assessment-issues'),checks=$('assessment-checks');root.replaceChildren();checks.replaceChildren();
+    const fallback=list(current?.findings).filter(f=>f.level!=='info').map((f,i)=>({id:`legacy-${i}`,title:f.title,level:f.level,observed:f.evidence,meaning:f.explanation,steps:[{action:f.next_step,expected:'按说明复查后，点击「再次检查」对照结果。'}],help_query:f.search}));
+    const issues=list(assessment?.issues).length?assessment.issues:fallback.length?fallback:[{id:'app_check',title:'回到发生问题的 App，重试原来的操作',level:'info',observed:'本轮检查由 curl 访问所填网址，没有使用 App 的登录账号。',meaning:'浏览器与 App 可能使用不同的代理设置和服务地址。请按实际功能继续验证。',steps:[{action:'在浏览器打开同一网址，再回到原来的 App 重试发生故障的操作。',expected:'如果网页可用而 App 失败，优先查看 App 的代理设置、登录状态和具体错误。'},{action:'如果问题偶尔出现，打开“持续观察”并开始；故障发生时，填写 App 名称、操作和报错，再点击“保存备注”。',expected:'查看故障前后的检查时间点，确认哪些网站同时连接失败。'}],help_query:'App'}];
+    issues.forEach((issue,index)=>{const card=el('details',`action-card ${statusLevel(issue.level)}`);if(index===0)card.open=true;const sum=el('summary'),number=el('span','action-number',String(index+1).padStart(2,'0')),heading=el('div');heading.append(el('h3','',issue.title||'继续排查'),el('p','',stringify(issue.observed||'')));sum.append(number,heading,icon('chevron'));const body=el('div','action-body');if(issue.meaning)body.append(el('p','meaning',issue.meaning));const steps=el('ol','action-steps');list(issue.steps).forEach((step,stepIndex)=>{const li=el('li');li.append(el('strong','',step.action||''));if(stepIndex===0){const links=issueTargetLinks(issue,current);if(links)li.append(links);}if(step.expected)li.append(el('p','',step.expected));steps.append(li);});body.append(steps);const controls=el('div','issue-actions');if(index===0&&list(current?.probes).length&&list(current.probes).every(p=>!p.http_code)){const exportButton=el('button','secondary-button','导出资料给其他设备');exportButton.addEventListener('click',()=>showDialog('export-dialog'));controls.append(exportButton);}if(index===0){const observe=el('button','secondary-button','持续观察');observe.addEventListener('click',()=>view('timeline'));controls.append(observe);}if(issue.help_query){const help=el('button','text-button','查看相关帮助');help.addEventListener('click',()=>openHelp(issue.help_query));controls.append(help);}body.append(controls);const terms=issueSearchTerms(issue,current),search=el('div','issue-search'),copy=el('button','text-button','复制');copy.setAttribute('aria-label','复制搜索关键词');copy.addEventListener('click',()=>copySearchTerms(terms,copy));search.append(el('span','','搜索关键词'),el('code','',terms),copy);body.append(search);card.append(sum,body);root.append(card);});
+    const checkItems=list(assessment?.checks);checkItems.forEach(c=>{const item=el('div',`check-item ${statusLevel(c.status)}`),header=el('div');header.append(el('span','check-dot'),el('strong','',c.label||c.id),el('span','check-status',c.status_text||levelText[c.status]||'未确认'));item.append(header,el('p','',c.detail||levelText[c.status]||'未确认'));checks.append(item);});$('assessment-checks').parentElement.classList.toggle('hidden',!checkItems.length);
+    $('assessment-scope').textContent='已检查的项目';$('scope-detail').textContent=assessment?.scope||'读取 Mac 网络设置，使用 curl 下载所填网址的内容。curl 没有使用你的浏览器登录状态。未指定代理的请求仍可能经过系统 VPN；App 内的登录、通话和上传需要另外验证。';
+  }
+  function factRow(f){const d=el('details','fact'),sum=el('summary'),label={vpn_services:'VPN / TUN',default_route:'默认网络接口',dns:'DNS 服务器'}[f.id]||f.label;sum.append(el('span','fact-label',label),el('span','fact-value',stringify(f.value)));d.append(sum,el('p','',f.explanation||'打开左侧“原始信息”，可查看读取该设置时执行的命令与输出。'));return d;}
+  function renderFacts(items){const facts=list(items),keyIds=['system_proxy',facts.some(f=>f.id==='vpn_services')?'vpn_services':'tunnel','default_route','dns','proxy_apps'];$('key-facts').replaceChildren();$('facts').replaceChildren();if(!facts.length){$('key-facts').append(empty('尚未读取'));$('fact-count').textContent='';return;}keyIds.forEach(id=>{const f=facts.find(item=>item.id===id);if(f)$('key-facts').append(factRow(f));});const other=facts.filter(f=>!keyIds.includes(f.id));other.forEach(f=>$('facts').append(factRow(f)));$('fact-count').textContent=`${other.length} 项`;}
+  function renderProbes(items){
+    const probes=list(items),hasComparisons=new Set(probes.map(p=>p.route)).size>1,root=$('probes');root.replaceChildren();$('probe-count').textContent=probes.length?`${probes.length} 项测试`:'';
+    if(!probes.length){const row=el('tr'),td=el('td','empty','尚无测试结果');td.colSpan=4;row.append(td);root.append(row);return;}
+    probes.forEach((p,i)=>{
+      const row=el('tr',`probe-main-row ${i%2===1?'alternate':''}`),result=el('td');
+      const source=list(sample()?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`);
+      result.append(el('span',`result-text ${statusLevel(p.status)}`,probeOutcome(p,sample())));
+      let host=p.target;try{host=new URL(p.target).host;}catch(_){}
+      const target=el('td','target');target.title=p.target||'';let targetLink=null;try{const address=new URL(p.target);if(['http:','https:'].includes(address.protocol)&&!address.username&&!address.password){targetLink=el('a','target-link',host);targetLink.href=address.href;targetLink.target='_blank';targetLink.rel='noopener noreferrer';targetLink.title=`在浏览器打开 ${host}`;targetLink.setAttribute('aria-label',`在浏览器打开 ${host}`);}}catch(_){}target.append(targetLink||document.createTextNode(host));
+      const noExplicitProxy=p.route==='no_explicit_proxy'||/未指定|无应用层代理/.test(p.label||'');
+      const routeLabel=noExplicitProxy?'未指定代理':p.proxy_source==='system'?'本机代理 · 来自系统设置':p.proxy_source==='manual'?'本机代理 · 手动填写':'指定本机代理';if(hasComparisons||!noExplicitProxy)target.append(el('span','route-label',routeLabel));
+      const detailsCell=el('td'),button=el('button','icon-button probe-chevron');button.append(document.createTextNode('详情'),icon('chevron'));button.setAttribute('aria-label',`展开 ${host} 的测试详情`);button.title='查看测试详情';button.setAttribute('aria-expanded','false');button.setAttribute('aria-controls',`probe-detail-${i}`);detailsCell.append(button);
+      row.append(target,result,el('td','latency',Number.isFinite(p.latency_ms)?`${Math.round(p.latency_ms)} ms`:'—'),detailsCell);
+      const detailRow=el('tr','probe-detail-row hidden');detailRow.id=`probe-detail-${i}`;const detail=el('td');detail.colSpan=4;
+      const routeDetail=noExplicitProxy?'连接方式：未给 curl 指定 HTTP 或 SOCKS 代理。系统 VPN／TUN 仍可能转发这次请求。':`连接方式：${routeLabel}${p.proxy_address?` · ${p.proxy_address}`:''}。`;
+      detail.append(el('pre','',`检查网址：${p.target||'—'}\n${routeDetail}\n${p.detail||'该请求没有记录其他说明。'}${source?.error?`\n原始错误：${source.error}`:''}`));detailRow.append(detail);
+      button.addEventListener('click',()=>{const open=detailRow.classList.toggle('hidden')===false;button.setAttribute('aria-expanded',String(open));button.title=open?'收起测试详情':'查看测试详情';button.setAttribute('aria-label',`${open?'收起':'展开'} ${host} 的测试详情`);});root.append(row,detailRow);
+    });
+  }
+  function renderFindings(items){const all=list(items),hasAssessment=list(sample()?.assessment?.issues).length>0,issues=all.filter(f=>f.level!=='info'&&!/默认流量入口经过隧道/.test(f.title||'')&&(!hasAssessment||!/指定本机代理后收到 HTTP|部分网站测试失败|部分网站返回 HTTP/.test(f.title||'')));const root=$('findings');root.replaceChildren();root.closest('.additional-findings').classList.toggle('hidden',!issues.length);$('finding-count').textContent=issues.length?`${issues.length} 项`:'';if(!issues.length)return;issues.forEach(f=>{const row=el('details',`finding ${statusLevel(f.level)}`),sum=el('summary');sum.append(el('span','finding-title',f.title),el('span','finding-evidence',stringify(f.evidence)));const body=el('div','finding-body');[['检查结果',f.evidence],['可能原因',f.explanation],['排查建议',f.next_step]].forEach(([label,value])=>{if(value){const p=el('p');p.append(el('b','',`${label}：`),document.createTextNode(stringify(value)));body.append(p);}});if(f.search){const p=el('div','finding-search','搜索词：');p.append(el('code','',stringify(f.search)));body.append(p);}row.append(sum,body);root.append(row);});}
+  function renderTimeline(items,samples){const strip=$('sample-strip');strip.replaceChildren();samples.forEach((s,i)=>{const b=el('button',`sample-tick ${statusLevel(s.summary?.level)}${selectedSample===i||(selectedSample===-1&&i===samples.length-1)?' selected':''}`);b.title=`${time(s.timestamp)} · ${s.assessment?.title||s.summary?.title||'检查记录'}`;b.textContent=time(s.timestamp).slice(0,5);b.setAttribute('aria-label',b.title);b.addEventListener('click',()=>{selectedSample=i;render(true);view('overview');});strip.append(b);});$('timeline-range').textContent=samples.length?`${time(samples[0].timestamp)} — ${time(samples[samples.length-1].timestamp)}`:'尚无记录';$('timeline-hint').classList.toggle('hidden',!samples.length);$('observation-latest').classList.toggle('hidden',!samples.length);$('observation-latest').textContent=samples.length?`最近一次：${samples[samples.length-1].summary?.title||'检查已完成'}`:'';$('observation-counts').textContent=`${samples.length} 次检查 · ${items.length} 条变化与备注`;const root=$('timeline');root.replaceChildren();if(!items.length){root.append(empty('尚未记录到网络设置变化或故障备注。'));return;}items.slice().reverse().forEach(e=>{const row=el('div','timeline-item'),content=el('div');const eventTitle=e.title==='人工标记'?'故障备注':e.title||'记录';let detail=stringify(e.detail);if(e.title==='开始观察')detail=detail.replace(/目标间隔 (\d+) 秒，最长 (\d+) 秒；.*$/,(_,interval,duration)=>`每 ${interval} 秒检查一次，计划观察 ${Number(duration)/60} 分钟。`);content.append(el('strong','',eventTitle),el('p','',detail));row.append(el('time','',time(e.timestamp)),content);root.append(row);});}
+  function evidenceMatches(e,query,onlyProblems){const searchable=[e.label,e.id,Array.isArray(e.command)?e.command.join(' '):e.command,e.output,e.error].join(' ').toLowerCase();return (!query||searchable.includes(query.toLowerCase()))&&(!onlyProblems||e.status!=='ok'||Number(e.returncode)>0);}
+  function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('details','evidence-item'),sum=el('summary','',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);d.append(sum,meta,pre);if(query)d.open=true;root.append(d);});}
+  function render(force=false){renderControls();renderSessions();const current=sample(),samples=list(data()?.samples),events=list(data()?.events);const key=JSON.stringify([selectedSession,selectedSample,samples.length,current?.timestamp,events.length,state.error]);if(!force&&key===lastRenderKey)return;lastRenderKey=key;$('sample-time').textContent=current?`${selectedSample>=0?'选中检查 · ':''}${time(current.timestamp,true)}${Number.isFinite(current.duration_ms)?` · 耗时 ${(current.duration_ms/1000).toFixed(1)} 秒`:''}`:'';$('evidence-time').textContent=current?time(current.timestamp,true):'';$('status-symbol').className=`status-symbol ${statusLevel(current?.assessment?.level||current?.summary?.level)}`;renderFacts(current?.facts);renderProbes(current?.probes);renderFindings(current?.findings);renderHeroTargets(current);renderAssessment(current);renderTimeline(events,samples);renderEvidence(current?.evidence);}
+  async function refresh(){if(quitting)return;if(refreshing)return refreshing;clearTimeout(pollTimer);refreshing=(async()=>{try{const next=await api('/api/state');if(!next||typeof next!=='object')throw new Error('本地工具返回了空状态。');state=next;$('connection-status').textContent='';error(state.error||'');render();}catch(e){error(`无法读取本地工具：${e.message} 已有结果仍可查看；如果工具已退出，请重新启动。`);$('connection-status').textContent='本地连接中断';}finally{refreshing=null;if(!quitting)pollTimer=setTimeout(refresh,2000);}})();return refreshing;}
+  async function action(path,body,message){if(pending)return false;pending=true;renderControls();try{await api(path,body);error('');if(message)toast(message);await refresh();return true;}catch(e){error(e.message);return false;}finally{pending=false;renderControls();}}
+  async function start(kind){try{$('settings-error').classList.add('hidden');const config=options();selectedSession='';history=null;selectedSample=-1;view(kind==='start'?'timeline':'overview');render(true);await action(`/api/${kind}`,config,kind==='start'?'已开始观察。':'已开始检查。');}catch(e){$('settings-error').textContent=e.message;$('settings-error').classList.remove('hidden');showDialog('settings');}}
+  async function loadSession(id){const request=++sessionRequest;try{const result=id?await api(`/api/session?id=${encodeURIComponent(id)}`):null;if(request!==sessionRequest)return;history=id?{...(result||{}),samples:list(result?.samples),events:list(result?.events)}:null;selectedSession=id;selectedSample=-1;render(true);return true;}catch(e){if(request!==sessionRequest)return;error(e.message);return false;}}
+  async function download(format){const button=$(`export-${format}`);button.disabled=true;try{const id=selectedSession||state.session_id;const blob=await api(`/api/export?session=${encodeURIComponent(id||'')}&format=${format}`,undefined,true);const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=`NetworkLens-${id||'report'}.${format}`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);const message=window.netlensNative?'请选择保存位置。':'下载已发起，请在浏览器下载列表中确认文件。';$('export-status').textContent=message;$('export-status').classList.remove('hidden');}catch(e){closeDialog('export-dialog');error(`导出失败：${e.message}`);}finally{button.disabled=false;}}
+  async function copySummary(){try{const id=selectedSession||state.session_id,blob=await api(`/api/export?session=${encodeURIComponent(id||'')}&format=md`,undefined,true),report=await blob.text(),text=`我在 macOS 上遇到了网络问题。\n具体应用 / 操作：[请补充]\n异常现象与发生时间：[请补充]\n最近调整过的设置：[请补充；没有则写无]\n请根据以下采集结果区分事实与可能原因，并给出逐步排查建议。\n\n${report}`;let copied=false;if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);copied=true;}catch(_){/* Web views may require a synchronous copy fallback. */}}if(!copied){const area=el('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';$('export-dialog').append(area);area.focus();area.select();try{copied=document.execCommand('copy');}finally{area.remove();}}if(!copied)throw new Error('浏览器不允许复制，请下载文字报告。');$('export-status').textContent='报告已复制。请补充 App 名称、操作步骤、报错和时间，再发送给协助者。';$('export-status').classList.remove('hidden');}catch(e){closeDialog('export-dialog');error(`复制失败：${e.message}`);}}
+  document.querySelectorAll('[data-icon]').forEach(node=>node.append(icon(node.dataset.icon)));
+  document.querySelectorAll('dialog').forEach(dialog=>{dialog.addEventListener('close',notifyNative);dialog.addEventListener('cancel',()=>setTimeout(notifyNative,0));});
+  if(window.netlensNative)document.documentElement.classList.add('native');
+  const helpArticles=[
+  {title:'连接关闭或接收数据中断（curl 52 / curl 56）',category:'网站与应用',keywords:'连接关闭 连接中断 接收失败 curl 52 curl 56',paras:['curl 52 表示连接建立后，对方没有返回 HTTP 状态码就关闭了连接；curl 56 表示接收服务器数据时发生错误。','点击本条结果中的网址，在浏览器打开并记录具体提示。使用代理时，打开代理软件的日志，查找同一域名和时间附近的连接关闭或传输错误。','再次检查后，对照其他网址：多个网址同时中断时核对本机网络和代理连接；仅一个网址反复失败时，核对该网站及其代理规则。']},
+  {
+    "title": "第一次使用：从检查到排查",
+    "category": "开始使用",
+    "keywords": "开始检查 再次检查 使用方法",
+    "paras": [
+      "点击“当前检查”中的“开始检查”。通常约 20 秒后，页面会显示所查网址、HTTP 状态码，以及网页下载是否完成。每个网址只代表该网址本次请求的结果。",
+      "从第一张“排查步骤”卡片开始：先看记录到的错误，再按编号操作。点击卡片中的网址可打开浏览器，验证同一个网站。完成建议的操作后，回到本页点击“再次检查”。",
+      "如果问题时有时无，打开“持续观察”，选择间隔和时长后开始。发生卡顿、断连或恢复时，写明 App 名称、正在进行的操作和报错，再点击“保存备注”。"
+    ]
+  },
+  {
+    "title": "本工具到底检查了什么",
+    "category": "开始使用",
+    "keywords": "检查范围 目标 对象 curl 限制",
+    "paras": [
+      "工具读取这台 Mac 的网络接口、默认路由、DNS 服务器、系统代理和 VPN／TUN 信息；同时用系统 curl 命令访问“检查设置”中的网址。默认网址为 Apple、百度和 ChatGPT，可替换为出现问题的网站。",
+      "每个网址发送一次 HTTP GET 请求：记录域名解析、TCP 连接、TLS 安全连接和内容下载的结果。建立连接限时 3 秒，一次请求总计限时 6 秒；正文最多下载 1 MiB。检查不会加载页面里的图片、脚本等其他资源，也不会跟随网页跳转。",
+      "curl 没有使用浏览器的 Cookie 和登录账号。需要登录、视频通话、上传或长时间连接的功能，请回到对应 App 实际操作，再结合这里同一时刻的结果判断。",
+      "“未指定代理”表示没有给 curl 指定 HTTP／SOCKS 代理；系统 VPN 或 TUN 仍可能转发请求。填写本机代理地址后，会增加一组使用该地址的请求，供你对照。"
+    ]
+  },
+  {
+    "title": "HTTP 200，但网页下载超时（curl 28）",
+    "category": "网站与应用",
+    "keywords": "下载 超时 HTTP 200 curl 28 正文 6秒",
+    "paras": [
+      "HTTP 200 表示服务器已接受这次请求并开始返回正常响应；curl 28 表示请求达到时间限制。本工具中，两者一起出现时，说明已收到 HTTP 200，但网页内容未在 6 秒内下载完。",
+      "点击结果中的域名，在浏览器打开同一网址。若页面能正常显示，请回到原来的 App 重试发生故障的功能；若页面持续加载或内容缺失，记录浏览器报错和时间，再点击“再次检查”。",
+      "若多次检查都超时，打开“持续观察”并保存故障备注。对照其他网址：仅一个网站超时，优先核对该网站、代理规则和代理服务器；多个网站同时超时，再检查当前 Wi‑Fi／有线网络及 VPN 连接。"
+    ]
+  },
+  {
+    "title": "网页能打开，App 却连不上",
+    "category": "网站与应用",
+    "keywords": "网页能打开App却连不上 应用 软件 浏览器正常 聊天 登录",
+    "paras": [
+      "浏览器和 App 可能使用不同的代理设置、登录账号和服务地址。网站首页可以下载时，App 的登录接口、消息连接或上传接口仍可能失败。",
+      "回到发生问题的 App，重复原来的操作，例如发送消息或上传文件，记录完整错误和时间。打开该 App 的“设置”，查找“网络”“连接”或“代理”；若存在代理设置，核对地址、端口和代理类型是否与当前代理软件一致。",
+      "如果 App 报“登录过期”或“需要认证”，按 App 提示重新登录；如果报连接超时，先保存错误，在本工具开始持续观察。把 App 故障时间与相邻检查结果对照，可以判断网页请求是否也在同一时段失败。"
+    ]
+  },
+  {
+    "title": "DNS 解析失败：网址未转换为 IP 地址",
+    "category": "基础概念",
+    "keywords": "DNS 域名 curl 5 curl 6 找不到服务器 无法解析",
+    "paras": [
+      "DNS 解析是把域名（例如 www.apple.com）转换为 IP 地址。curl 6 表示目标网站域名解析失败；curl 5 表示代理服务器域名解析失败。解析失败时，后续网站连接通常还没有开始。",
+      "先在“检查设置”核对网址拼写，再点击“再次检查”。如果只有一个域名失败，在浏览器打开同一网址，确认是否存在拼写错误或网站已停止服务。",
+      "如果多个域名都失败，打开苹果菜单 → 系统设置 → 网络 → 当前使用的网络 → 详细信息 → DNS，记录 DNS 服务器地址。使用公司网络或 VPN 时，向管理员核对这些地址是否符合当前网络要求；更改前保留原设置，以便恢复。"
+    ]
+  },
+  {
+    "title": "TCP 连接失败（curl 7）",
+    "category": "基础概念",
+    "keywords": "连接失败 Connection refused 端口 curl 7 TCP",
+    "paras": [
+      "TCP 连接用于让电脑与网站服务器或代理服务器建立通信。curl 7 表示连接失败。具体失败对象请查看该网址的“详情”和“原始信息”。",
+      "如果失败对象是 127.0.0.1 或 localhost，这是本机代理。打开代理软件，确认它正在运行，并找到 HTTP／SOCKS 监听端口；把“检查设置”中的代理地址与软件显示的协议、地址和端口逐项核对。",
+      "如果失败对象是网站服务器，在浏览器打开同一网址。仅这个网站失败时，核对网站服务和代理规则；多个网站都失败时，打开系统设置 → 网络，确认当前网络已连接，并查看 VPN 是否显示错误。"
+    ]
+  },
+  {
+    "title": "TLS 连接失败或证书校验失败",
+    "category": "基础概念",
+    "keywords": "TLS SSL 证书 证书校验 curl 35 curl 60 安全连接",
+    "paras": [
+      "TLS 是 HTTPS 使用的加密连接。curl 35 表示建立 TLS 连接时失败；curl 60 表示服务器证书未通过校验。证书用于确认连接的服务器身份。",
+      "在浏览器打开同一网址，记录证书或安全连接提示；同时确认 Mac 的日期、时间和时区正确。如果多个网站都出现证书错误，核对代理软件、公司网络或安全软件是否进行了 HTTPS 检查。",
+      "公司网络需要专用证书时，请管理员确认应安装的证书和来源。保留完整证书错误进行搜索，避免跳过证书校验后继续输入账号或密码。"
+    ]
+  },
+  {
+    "title": "HTTP 401、403、407、429 分别表示什么",
+    "category": "网站与应用",
+    "keywords": "拒绝访问 登录 认证 限流 HTTP 状态码 HTTP 401 HTTP 403 HTTP 407 HTTP 429",
+    "paras": [
+      "HTTP 状态码由网站或代理返回，用来说明如何处理请求。401 通常要求登录；403 表示拒绝本次访问；407 表示代理要求身份认证；429 表示请求过于频繁。",
+      "401 或 403：点击域名在浏览器打开，完成网站要求的登录或验证，再重试原来的功能。如果浏览器可用而本工具仍报 403，网站可能限制了 curl 这类自动请求。",
+      "407：打开代理软件或联系网络管理员，核对代理账号和认证设置。429：按网站提示等待后重试；持续观察时可适当延长检查间隔。记录状态码和域名，方便搜索该服务的具体处理方法。"
+    ]
+  },
+  {
+    "title": "HTTP 500、502、503、504：服务器错误",
+    "category": "网站与应用",
+    "keywords": "服务器错误 服务端错误 HTTP 500 502 503 504",
+    "paras": [
+      "5xx 状态码表示处理请求的服务器或中间代理出现错误。500 是服务器内部错误，502 是网关收到无效响应，503 是服务暂时不可用，504 是网关等待上游服务器超时。",
+      "在浏览器打开同一网址，查看是否显示维护公告或相同错误。只有这个网站出错时，稍后再试，并查询该网站的服务状态；使用代理时，也核对代理软件是否报告连接失败。",
+      "保存发生时间、域名和状态码。多次复查仍失败时，用问题卡的“搜索关键词”查找该网站对应的错误说明。"
+    ]
+  },
+  {
+    "title": "HTTP 3xx：网站要求跳转到其他页面",
+    "category": "网站与应用",
+    "keywords": "网页跳转 重定向 301 302 307 308",
+    "paras": [
+      "301、302、307、308 等状态码表示网站要求转到另一个地址，常见于登录页面、地区页面或网址更换。本工具保留首次响应，不继续访问跳转地址。",
+      "点击检查结果中的网址，在浏览器查看跳转后的页面。若进入正常页面，说明这次跳转可以完成；若反复跳转或进入错误页，请记录最终网址和浏览器提示，再检查网站登录状态及代理设置。"
+    ]
+  },
+  {
+    "title": "下载达到 1 MiB 限额（curl 63）",
+    "category": "网站与应用",
+    "keywords": "1MiB 下载限额 大小 curl 63",
+    "paras": [
+      "为控制每次检查的流量，本工具最多下载 1 MiB 正文，约 1.05 MB。curl 63 表示内容大小触发了这个限制；此时可能已收到 HTTP 状态码，但正文没有全部下载。",
+      "点击域名，在浏览器查看页面是否能完整显示。若正常显示，可以继续验证原来的 App 功能；若浏览器也加载不完，记录现象并再次检查。"
+    ]
+  },
+  {
+    "title": "系统代理、App 代理和本机代理地址",
+    "category": "代理与 VPN",
+    "keywords": "系统代理 本机代理 HTTP SOCKS 监听 127.0.0.1 端口 环境变量 curl 97 代理协议协商",
+    "paras": [
+      "代理服务器代替应用转发请求。系统代理由 macOS 保存；有些 App 使用自己的代理设置；终端程序还可能读取 HTTP_PROXY、HTTPS_PROXY 等环境变量。它们可以分别配置，结果也可能不同。",
+      "查看系统代理：苹果菜单 → 系统设置 → 网络 → 当前使用的网络 → 详细信息 → 代理。记录已开启的类型、服务器和端口；若使用代理软件，也查看该软件是否开启了“系统代理”。",
+      "127.0.0.1 或 localhost 表示这台 Mac 本身。若代理软件显示 HTTP 端口为 7890，可在本工具“检查设置”中填写 http://127.0.0.1:7890；SOCKS5 端口请填写 socks5h://127.0.0.1:端口，由代理软件解析域名。地址和端口须按软件实际显示填写。",
+      "填写后再次检查，在“网站连接与下载结果”里对照“未指定代理”和“指定本机代理”。若只有指定代理失败，先核对代理软件运行状态、监听地址和端口。"
+    ]
+  },
+  {
+    "title": "VPN、TUN 和 utun 接口是什么",
+    "category": "代理与 VPN",
+    "keywords": "VPN TUN utun 隧道 默认路由",
+    "paras": [
+      "VPN 可以把网络流量送到另一台服务器。TUN 是供软件收发 IP 数据包的虚拟网络接口；macOS 常用 utun0、utun1 等名称表示这类接口。",
+      "看到 utun 接口，说明系统存在虚拟接口。是否影响当前请求，还需要结合默认路由、VPN 状态和网站连接结果查看。接口数量本身不表示故障。",
+      "“未指定代理”的请求也可能经过 VPN／TUN。打开正在使用的 VPN 或代理软件，查看连接状态和运行模式；在保存当前模式后，每次只调整一项，再回到本工具检查，以便确定是哪项调整改变了结果。"
+    ]
+  },
+  {
+    "title": "PAC 自动代理配置是什么",
+    "category": "代理与 VPN",
+    "keywords": "PAC 自动代理 脚本 规则 URL",
+    "paras": [
+      "PAC 是一段决定哪些网站使用代理的配置脚本。系统代理中开启“自动代理配置”时，会保存该脚本的网址。不同网站可能按脚本规则采用不同连接方式。",
+      "查看位置：苹果菜单 → 系统设置 → 网络 → 当前网络 → 详细信息 → 代理 → 自动代理配置。核对脚本网址是否来自你使用的代理软件或网络管理员。",
+      "本工具读取 PAC 设置，不执行脚本。“未指定代理”结果不能直接代表遵循 PAC 规则的 App；请在原 App 中重试，并核对代理软件对该网站的规则。"
+    ]
+  },
+  {
+    "title": "默认路由、网络接口和 DNS 服务器怎么看",
+    "category": "基础概念",
+    "keywords": "接口 en0 en1 WiFi 以太网 默认路由 DNS",
+    "paras": [
+      "网络接口是电脑连接网络的位置：可能是 Wi‑Fi、有线网卡，也可能是 VPN 虚拟接口。en0、en1 是系统分配的接口名，具体对应哪块网卡应查看采集结果中的接口说明。",
+      "默认路由决定没有更具体规则时，流量交给哪个网络接口和网关。网关通常是路由器，也可能属于 VPN。切换 Wi‑Fi、插拔网线或连接 VPN 后，这些信息可能变化。",
+      "如果多个网站连接失败，先打开系统设置 → 网络，确认正在使用的网络已连接，再看本工具是否记录到可用接口、默认路由和 DNS 服务器。将缺失项目与系统设置中的状态一起保存，便于继续排查。"
+    ]
+  },
+  {
+    "title": "没有取得日志或部分信息",
+    "category": "开始使用",
+    "keywords": "权限 不可用 未取得 采集失败 日志 错误 系统命令",
+    "paras": [
+      "部分系统命令可能因为权限、macOS 版本差异或执行超时而无法返回结果。“未取得”表示该项信息没有读到，请展开“原始信息”查看具体错误。",
+      "需要系统日志时，打开“检查设置”，勾选“附带最近 5 分钟系统网络日志”，再开始检查。日志可能记录 Wi‑Fi 切换、VPN 连接或系统网络事件；命令失败时会保留错误说明。",
+      "如果其余网址检查已经完成，可以先按这些结果排查。寻求帮助时，连同失败命令和原始错误一起提供，方便判断是权限问题还是网络故障。"
+    ]
+  },
+  {
+    "title": "如何回看断连前后的检查",
+    "category": "记录与分享",
+    "keywords": "持续观察 时段 历史 记录 断网 断连 时间",
+    "paras": [
+      "打开“检查记录”，用日期、域名或结果关键词查找。列表标题显示该段记录最后一次检查的结果；“需查看”的次数包含该段记录中曾出现的警告或错误。",
+      "打开一段记录后，在“持续观察”页点击时间点，可查看对应检查的完整结果。对照故障发生前后的网站结果、网络设置变化和你的备注，确认变化发生在什么时候。",
+      "每次检查之间仍有间隔。例如每隔 30 秒检查一次，持续几秒的断连可能没有被请求碰到。使用中遇到故障时，立即保存备注，写明 App、具体操作和报错。"
+    ]
+  },
+  {
+    "title": "导出报告、复制搜索关键词与隐私",
+    "category": "记录与分享",
+    "keywords": "分享 导出 ZIP 报告 搜索 隐私 脱敏",
+    "paras": [
+      "问题卡中的“搜索关键词”保留域名和错误码。点击“复制”，可粘贴到搜索引擎或其他设备的提问内容中；帮助页的搜索只查本机内置文章，不访问互联网。",
+      "点击“导出资料” → “保存求助包”，选择保存位置。ZIP 内包含网页报告、文字报告和检查数据；解压后打开 report.html，即可离线阅读。",
+      "导出会将 IP 地址、MAC 地址等信息替换为代号。分享前仍需检查公司域名、网络名称和你写入的备注；发送时补充具体 App、故障操作和发生时间。原始本机记录保留原数据，可通过“打开记录文件夹”查看。"
+    ]
+  }
+];
+  const normalizeHelp=text=>String(text||'').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu,'');
+  function helpQueryTokens(query){return (String(query).toLowerCase().match(/(?:curl|http)\s*\d+|[^\s\p{P}\p{S}]+/gu)||[]).map(normalizeHelp).filter(Boolean);}
+  function helpMatchScore(article,query){
+    if(!query.trim())return 1;
+    const normalized=normalizeHelp(query),title=normalizeHelp(article.title),aliases=normalizeHelp(article.keywords),body=normalizeHelp(article.paras.join(' ')),full=[title,aliases,body].join(' '),tokens=helpQueryTokens(query);
+    const match=term=>/^(curl|http)\d+$/.test(term)?new RegExp(term+'(?![0-9])').test(full):/^\d+$/.test(term)?new RegExp('(?<![0-9])'+term+'(?![0-9])').test(full):full.includes(term);
+    if(!tokens.length||!tokens.every(match))return 0;
+    if(title===normalized)return 2000;if(title.includes(normalized))return 1500;
+    return 100+tokens.filter(t=>title.includes(t)).length*100+tokens.filter(t=>aliases.includes(t)).length*30;
+  }
+  function renderHelp(){
+    const query=$('help-search').value.trim().toLowerCase();$('help-clear').classList.toggle('hidden',!query);
+    const categories=['全部','开始使用','网站与应用','代理与 VPN','基础概念','记录与分享'];$('help-categories').replaceChildren();categories.forEach(category=>{const b=el('button',category===helpCategory?'filter-chip active':'filter-chip',category);b.setAttribute('aria-pressed',String(category===helpCategory));b.addEventListener('click',()=>{helpCategory=category;renderHelp();});$('help-categories').append(b);});
+    const found=helpArticles.map((article,index)=>({article,index,score:helpMatchScore(article,query)})).filter(item=>(helpCategory==='全部'||item.article.category===helpCategory)&&item.score>0).sort((a,b)=>b.score-a.score||a.index-b.index).map(item=>item.article);
+    $('help-results-label').textContent=query?'搜索结果':helpCategory==='全部'?'常见问题':helpCategory;$('help-count').textContent=`${found.length} 篇`;
+    const root=$('guide-topics');root.replaceChildren();if(!found.length){root.append(empty('没有同时包含这些关键词的文章。请减少关键词，或清除搜索；错误码请使用 curl 28、HTTP 403 这样的写法。'));return;}
+    found.forEach(a=>{const d=el('details','guide-topic'),summary=el('summary');summary.append(el('span','topic-category',a.category),el('strong','',a.title),icon('chevron'));d.append(summary);a.paras.forEach(p=>d.append(el('p','',p)));root.append(d);});
+  }
+  renderHelp();renderTargetScope();
+  document.querySelectorAll('[data-view]').forEach(n=>n.addEventListener('click',()=>{view(n.dataset.view);renderControls();}));
+  document.querySelector('.skip').addEventListener('click',e=>{e.preventDefault();$('main').setAttribute('tabindex','-1');$('main').focus();});
+  $('settings-toggle').addEventListener('click',()=>showDialog('settings'));
+  $('observe-settings').addEventListener('click',()=>showDialog('settings'));
+  $('next-action').addEventListener('click',()=>{view('timeline');renderControls();});
+  $('scope-settings').addEventListener('click',()=>showDialog('settings'));
+  $('targets').addEventListener('input',renderTargetScope);
+  $('assessment-help').addEventListener('click',()=>openHelp('本工具到底检查了什么'));
+  $('workspace-export').addEventListener('click',()=>showDialog('export-dialog'));
+  $('observe-results').addEventListener('click',()=>{selectedSample=-1;render(true);view('overview');});
+  $('history-search').addEventListener('input',renderSessions);$('history-clear').addEventListener('click',()=>{$('history-search').value='';renderSessions();$('history-search').focus();});
+  $('help-search').addEventListener('input',renderHelp);$('help-clear').addEventListener('click',()=>{$('help-search').value='';renderHelp();$('help-search').focus();});
+  $('export-toggle').addEventListener('click',()=>showDialog('export-dialog'));
+  document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>closeDialog(b.dataset.close)));$('settings-done').addEventListener('click',()=>{if(validateSettingsDialog())closeDialog('settings');});
+  ['interval','duration'].forEach(id=>{const settings=$(id),timeline=$(`timeline-${id}`);settings.addEventListener('change',()=>{timeline.value=settings.value;renderControls();});timeline.addEventListener('change',()=>{settings.value=timeline.value;renderControls();});});
+  $('collect').addEventListener('click',()=>start('collect'));
+  $('monitor').addEventListener('click',()=>start('start'));
+  $('stop').addEventListener('click',()=>action('/api/stop',{},'已停止定时检查；当前正在执行的检查会完成并保存。'));
+  async function returnLive(){await loadSession('');view(state.monitoring?'timeline':'overview');renderControls();}$('return-live').addEventListener('click',returnLive);$('view-live-observation').addEventListener('click',returnLive);$('return-records').addEventListener('click',()=>{view('history');renderControls();});$('latest-sample').addEventListener('click',()=>{selectedSample=-1;render(true);});
+  $('note-form').addEventListener('submit',async e=>{e.preventDefault();const text=$('note').value.trim();if(!text){$('note-error').textContent='请输入发生的问题再保存，例如 App 名称、操作和报错。';$('note-error').classList.remove('hidden');$('note').focus();return;}$('note-error').classList.add('hidden');const saved=await action('/api/note',{text},'备注已保存。');if(saved)$('note').value='';});
+  ['zip','html','md'].forEach(format=>$(`export-${format}`).addEventListener('click',()=>download(format)));
+  $('copy-summary').addEventListener('click',copySummary);
+  $('evidence-search').addEventListener('input',()=>renderEvidence(sample()?.evidence));$('evidence-problems').addEventListener('change',()=>renderEvidence(sample()?.evidence));$('evidence-clear').addEventListener('click',()=>{$('evidence-search').value='';$('evidence-problems').checked=false;renderEvidence(sample()?.evidence);$('evidence-search').focus();});
+  ['open-folder','export-open-folder'].forEach(id=>$(id).addEventListener('click',()=>action('/api/open-folder',{},'已请求打开记录文件夹。')));
+  $('quit').addEventListener('click',async()=>{try{await api('/api/quit',{});quitting=true;clearTimeout(pollTimer);$('connection-status').textContent='工具已退出';toast('工具已退出，记录保存在本机。');document.querySelectorAll('button').forEach(b=>b.disabled=true);}catch(e){error(e.message);}});
+  window.netlensCommand=function(command){
+    if(!token||quitting)return;
+    if(command==='find'){if(currentView==='history')$('history-search').focus();else if(currentView==='guide')$('help-search').focus();else{view('evidence');renderControls();$('evidence-search').focus();}return;}
+    if(['overview','timeline','history','evidence','guide'].includes(command)){view(command);renderControls();return;}
+    if(command==='collect'&&!pending&&!state.busy&&!state.monitoring)return start('collect');
+    if(command==='observe'&&!pending){if(state.monitoring)return action('/api/stop',{},'已停止定时检查；当前正在执行的检查会完成并保存。');view('timeline');return;}
+    if(command==='settings')showDialog('settings');
+    if(command==='export')showDialog('export-dialog');
+  };
+  window.netlensDownloadStatus=function(status,filename){
+    const message=status==='saved'?(String(filename||'').endsWith('.zip')?'求助包已保存。解压后打开 report.html 查看报告；检查内容后再发送给他人。':'报告已保存。请先检查内容，再转交求助。'):status==='cancelled'?'已取消保存，记录仍保留在本机。':'保存失败，请重新导出或选择其他保存位置。';
+    $('export-status').textContent=message;$('export-status').classList.remove('hidden');
+    if(!$('export-dialog').open)toast(message);
+  };
+  notifyNative();
+  if(!token){error('缺少本地访问凭证，请通过工具的启动入口打开界面。');$('connection-status').textContent='缺少访问凭证';document.querySelectorAll('button').forEach(b=>{if(!b.dataset.view&&!b.dataset.close)b.disabled=true;});}else refresh();
+})();
