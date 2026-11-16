@@ -4,9 +4,11 @@
 
 ## 直接使用
 
-- 图形版：构建完成后双击 `网络观察.app`，构建方法见下方“运行与开发”。也可运行 `python3 -m netlens gui` 使用浏览器界面。
-- 终端版：在完整源码目录中双击 `网络观察-终端.command`，或运行 `python3 -m netlens tui`。按 **C** 检查，**M** 开始/停止观察，**N** 记下现场现象，**E** 导出，**H** 查看历史、**L** 返回实时，**1–6** 切换页面，**/** 搜索帮助，**[ / ]** 切换排查问题，**Q** 退出。
-- 软件出现故障时，可以从项目目录运行：`python3 -m netlens tui` 或 `python3 -m netlens collect`。
+- 图形版：从 [私有仓库 Releases](https://github.com/Kyoyen/NetworkLens/releases/latest) 下载 DMG，将 `网络观察.app` 拖入“应用程序”后打开。也提供 ZIP 包。**下载版内置 Python，无需安装 Python、依赖或编译工具。**
+- 终端版：在 App 的“检查”菜单选择“打开终端版”，或双击下载包里的 `网络观察-终端.command`；同样无需外部 Python。按 **C** 检查，**M** 开始/停止观察，**N** 记下现场现象，**E** 导出，**H** 查看历史、**L** 返回实时，**1–6** 切换页面，**/** 搜索帮助，**[ / ]** 切换排查问题，**Q** 退出。
+- 源码开发：在完整源码目录中运行 `python3 -m netlens tui` 或 `python3 -m netlens gui`，仅此方式需要自行准备 Python。
+
+下载包适用于 macOS 14+，包含 Apple Silicon 和 Intel 两种架构；Apple Silicon 已实测，Intel 实机及旧版 macOS 尚未实测。当前版本为 ad-hoc 签名，**未经过 Apple Developer ID 签名与公证**。首次打开可能被 macOS 拦截，按 [Apple 的官方说明](https://support.apple.com/102445) 在“系统设置 → 隐私与安全”确认“仍要打开”；不要关闭 Gatekeeper。私有仓库附件需要登录有访问权限的 GitHub 账号。
 
 第一次使用先确认首页列出的网站，再点击“开始检查”。结果页按“已观察到什么、意味着什么、具体怎么做、怎样判断结果”给出建议。页面不要求先导出才能排查。进入“持续观察”页后选择 15/30/60 秒的采样间隔和 5/10/30/60 分钟的观察时长，正常使用发生故障的 App，在异常或切换网络时添加备注，然后停止观察并导出求助包。当前已发出的检查会在自身时限内结束。
 
@@ -43,9 +45,9 @@ ZIP 包包含：`report.html`、`求助报告.md`、全量采样 `evidence.json`
 
 ## 运行与开发
 
-源码需要 macOS 与 Python 3.10+，使用 Python 标准库和系统网络命令，无第三方 Python 依赖。本轮已在 Apple Silicon Mac、Python 3.13 上验证。原生 App 构建另需 Xcode Command Line Tools（提供 Swift 编译器）；前端回归测试需 Node.js。
+仅开发和重新构建需要 macOS、Python 3.10+。业务源码使用 Python 标准库和系统网络命令。打包另需 `macos/requirements-build.txt` 中的 PyInstaller 和 Xcode Command Line Tools；前端回归测试需 Node.js。通用版构建需 python.org 的 universal2 Python 及同架构运行库，本轮使用 Python 3.13.5、PyInstaller 6.16.0。
 
-App 壳使用系统 Cocoa/WebKit，构建时记录 Python 路径，未内置 Python 运行环境。换一台 Mac 应重新克隆源码并构建；不要直接复制旧 App 或本机缓存。离线 HTML 报告不需要 Python。
+App 壳使用系统 Cocoa/WebKit，内置冻结的 Python 后端、标准库和动态库，通过 App 内的相对路径启动。GUI 与 TUI 共用该后端，脱离源码目录仍可运行。离线 HTML 报告可在其他设备上直接打开。
 
 ```sh
 git clone https://github.com/Kyoyen/NetworkLens.git
@@ -59,10 +61,12 @@ python3 -m netlens export --session 记录编号 --format html
 python3 -B -m unittest discover -s tests -v
 node --check netlens/web/app.js
 node tests/test_web.js
-python3 macos/build.py       # 重建独立窗口 App，需要 Swift 编译器，最多 300 秒
+python3 -m pip install -r macos/requirements-build.txt  # 仅构建机需要
+python3 macos/build.py       # 构建通用 App、DMG、ZIP，各子命令均有时限
+python3 macos/smoke_test.py "$HOME/Library/Caches/NetworkLensBuild/NetworkLens-0.2.0-universal2.app"
 ```
 
-构建输出为 `~/Library/Caches/NetworkLensBuild/网络观察.app`。可直接打开验证，再用 Finder 复制到 `~/Applications`；若已有旧版，先退出旧版应用。仓库不包含构建后的 App、实际网络记录、导出包、临时截图或 Agent 评议原始响应。
+构建输出位于 `~/Library/Caches/NetworkLensBuild/`，包括 App、DMG、ZIP 和 SHA-256 校验文件。使用 `--output` 指定独立目录；已有同版本 App 时会停止，避免覆盖正在使用的文件。可用 `--arch arm64` 或 `--arch x86_64` 构建单架构版本。更新时先退出旧版再替换 App，历史数据留在用户 Library 目录。源码仓库不包含实际网络记录、导出包、临时截图或 Agent 评议原始响应；二进制通过 Release 附件分发。
 
 当前设置仅本次打开期间有效。旧记录中的原始变化日志保留当时文字，新采集的变化使用当前说明格式。
 

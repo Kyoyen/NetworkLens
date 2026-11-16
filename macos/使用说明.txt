@@ -1,0 +1,30 @@
+网络观察 · 无需安装 Python 的 Mac 应用
+
+打开方法
+1. 下载并打开 DMG，将“网络观察.app”拖入“Applications（应用程序）”。
+   如果下载的是 ZIP，解压后将“网络观察.app”拖入“应用程序”。
+2. 从“应用程序”双击“网络观察”。先确认要检查的网址，再点“开始检查”。
+3. 结果页会说明发现了什么、可以采取什么操作，以及如何判断是否恢复。
+
+首次打开提示
+当前版本未使用 Apple Developer ID 签名，也未经过 Apple 公证。
+如果 macOS 阻止打开，请确认文件来自你有权限访问的 Kyoyen/NetworkLens 私有仓库；
+按 Apple 的说明，在“系统设置 → 隐私与安全”查看本应用的提示并选择“仍要打开”。
+https://support.apple.com/102445
+请勿关闭 Gatekeeper 或安装额外的 Python、编译工具。
+
+终端版
+图形窗口的“检查”菜单中选择“打开终端版”，或双击包内“网络观察-终端.command”。
+终端版同样使用 App 内置运行环境。C 检查，M 开始/停止观察，H 历史，E 导出，Q 退出。
+
+适用范围
+macOS 14 或以上，通用二进制包含 Apple Silicon 与 Intel 架构。
+本次已在 Apple Silicon Mac 实测；Intel 实机与旧版 macOS 尚未实测。
+无需联网安装依赖；网络故障时仍可打开应用、阅读帮助、查看记录和导出。
+读取配置与网址检查不会自动修改 DNS、代理或路由。
+
+记录与更新
+记录保存在 ~/Library/Application Support/NetworkLens/，不会自动上传。
+更新前退出旧版，再替换 App；已经保存的历史记录保留。
+导出的 report.html 可在其他设备离线打开，分享前检查域名和备注中的私人信息。
+应用内第三方运行环境许可证位于 Contents/Resources/Licenses。

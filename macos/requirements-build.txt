@@ -1,0 +1,2 @@
+# Developer-only build dependency. Release users install nothing.
+pyinstaller==6.16.0

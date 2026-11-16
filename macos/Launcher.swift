@@ -30,10 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.contentView = web; window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps:true)
         web.loadHTMLString("<html><meta charset='utf-8'><body style='background:#fff;color:#333;font:15px -apple-system;padding:48px'><p>正在启动本地服务…</p></body></html>", baseURL:nil)
         let root = Bundle.main.resourceURL!
-        let configured = (try? String(contentsOf:root.appendingPathComponent("python-path.txt"), encoding:.utf8))?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-        let python = [configured,"/Library/Frameworks/Python.framework/Versions/3.13/bin/python3","/opt/homebrew/bin/python3","/usr/bin/python3"].first{ !$0.isEmpty && FileManager.default.isExecutableFile(atPath:$0) }
-        guard let python else { fail("没有找到 Python 3。请安装 Python 3.10 或以上。应用不需要第三方 Python 包。"); return }
-        let p = Process(); p.executableURL = URL(fileURLWithPath:python); p.arguments = ["-I","-B",root.appendingPathComponent("launch.py").path]
+        let backend = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/backend/netlens-backend")
+        guard FileManager.default.isExecutableFile(atPath:backend.path) else { fail("应用内置运行环境缺失。请重新下载完整的网络观察.app，再打开；无需安装 Python。"); return }
+        let p = Process(); p.executableURL = backend; p.arguments = ["serve"]
         p.currentDirectoryURL = root
         var env = ProcessInfo.processInfo.environment; env["PYTHONUNBUFFERED"] = "1"; p.environment = env
         let pipe = Pipe(); p.standardOutput = pipe
@@ -77,6 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         for (title,cmd,key) in [("放大","zoomIn","+"),("缩小","zoomOut","-"),("实际大小","resetZoom","0")] { let item=viewMenu.addItem(withTitle:title,action:#selector(menuCommand(_:)),keyEquivalent:key);item.target=self;item.representedObject=cmd }
         let toolItem=NSMenuItem();toolItem.title="检查";menu.addItem(toolItem);let tools=NSMenu(title:"检查");toolItem.submenu=tools
         for (title,cmd,key) in [("检查一次","collect","r"),("开始或停止观察","observe","m"),("检查设置…","settings",","),("导出记录…","export","e")] { let item=tools.addItem(withTitle:title,action:#selector(menuCommand(_:)),keyEquivalent:key);item.target=self;item.representedObject=cmd }
+        tools.addItem(.separator())
+        let terminal = tools.addItem(withTitle:"打开终端版",action:#selector(openTerminal),keyEquivalent:"");terminal.target=self
+    }
+    @objc func openTerminal() {
+        guard let script=Bundle.main.resourceURL?.appendingPathComponent("网络观察-终端.command") else { return }
+        NSWorkspace.shared.open(script)
     }
     @objc func menuCommand(_ sender:NSMenuItem) { command(sender.representedObject as? String ?? "") }
     func command(_ value:String) {
