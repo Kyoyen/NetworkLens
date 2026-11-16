@@ -30,3 +30,9 @@
 参考[Apple布局规范](https://developer.apple.com/design/human-interface-guidelines/layout)、[侧栏规范](https://developer.apple.com/design/human-interface-guidelines/sidebars)及[搜索规范](https://developer.apple.com/design/human-interface-guidelines/search-fields)。
 
 验证覆盖真实检查、模拟DNS/TCP/TLS/HTTP错误分类、超时已收到回应、内容达到容量限制、旧记录解释兼容，以及真实窗口中的检查→理解→操作建议→复查、观察、记录搜索、帮助搜索与导出。视觉看实际截图；独立走查发现的问题修正后回到对应步骤验证。
+
+## 离开 Agent 后仍可使用
+
+主要路径是“确认检查对象 → 检查和理解现象 → 自己搜索／按步骤复查 → 需要协助时准备资料 → 预览分享内容 → 将 ZIP 与接手提示词交给协助者”。每页说明适用问题、检查对象、用户动作和下一步。搜索与求助作为独立页面，入口不埋在格式菜单内。
+
+传统检索使用不带私人标识的准确错误码和术语；问题描述为可读短段落；ZIP 提供可被另一位 Agent 独立理解的证据、范围、缺失项和说明。原始配置与日志属于本机诊断视图，分享时默认数据最小化。额外内容逐项选择，实际预览与导出固定到同一份数据；修改选择必须重新核对。安全提示用具体类别和例子解释，不能把自动替换写成绝对匿名保证。

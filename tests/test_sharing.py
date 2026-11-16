@@ -1,0 +1,193 @@
+import copy
+import json
+import tempfile
+import unittest
+import zipfile
+
+from netlens.report import export_report, share_preview
+
+
+def fixture():
+    target = 'https://alice:secret@private.corp.example.com/private-project/client-42?token=SIGNATURE'
+    sample = {
+        'timestamp': '2026-11-16T12:00:00+08:00', 'duration_ms': 6100,
+        'facts': [
+            {'id': 'default_route', 'label': '默认路由', 'value': 'utun9', 'level': 'ok'},
+            {'id': 'vpn_services', 'label': 'VPN 服务', 'value': 'Acme Internal Team · 已连接', 'level': 'ok'},
+            {'id': 'dns', 'label': 'DNS 服务器', 'value': '192.168.2.3', 'level': 'ok'},
+        ],
+        'probes': [{'target': target, 'route': 'no_explicit_proxy', 'http_code': 200,
+                    'returncode': 28, 'status': 'warn', 'latency_ms': 6001,
+                    'detail': 'raw-only-phrase UserName Private Person', 'proxy_source': 'none'}],
+        'evidence': [{'id': 'probe_no_explicit_proxy_' + target, 'label': '网址请求 ' + target,
+                      'status': 'warn', 'returncode': 28, 'duration_ms': 6001,
+                      'command': 'curl ' + target,
+                      'output': 'HostName = MyPrivateMac\nhttps://private.corp.example.com/more-secret-project\nAuthorization: Bearer BIG_SECRET_TOKEN\nCookie: secret_cookie\n',
+                      'error': 'raw-only-error private_person'}],
+        'fingerprint': {
+            '系统代理': {'HTTPEnable': '1', 'HTTPProxy': 'corp-proxy', 'HTTPPort': '7890',
+                       'ProxyAutoConfigURLString': 'https://subscription.example.com/s/abc?token=PAC_SECRET'},
+            '系统 VPN 服务': [{'name': 'Acme Internal Team', 'status': 'Connected'}],
+            'IPv4 默认路由': {'interface': 'utun9', 'gateway': '192.168.2.3'},
+            '目标系统解析': {'private.corp.example.com': ['192.168.2.3']},
+            '探测状态': {target + '|no_explicit_proxy': '200:warn:28'},
+            '接口连接状态': {'en0': ['inet 192.168.2.3 netmask 0xffffff00', 'status: active']},
+        },
+    }
+    return {'session_id': 'local-session-id', 'samples': [sample], 'events': [
+        {'timestamp': sample['timestamp'], 'title': '人工标记', 'detail': 'note-only-person-secret'},
+        {'timestamp': sample['timestamp'], 'title': '状态变化', 'detail': 'Acme Internal Team changed'},
+    ]}
+
+
+class ShareTests(unittest.TestCase):
+    def archive(self, data, options=None):
+        with tempfile.TemporaryDirectory() as folder:
+            path = export_report(data, folder, options=options)
+            with zipfile.ZipFile(path) as z:
+                return {name: z.read(name).decode() for name in z.namelist()}
+
+    def test_default_does_not_leak_identifiers_or_raw_text(self):
+        files = self.archive(fixture())
+        text = '\n'.join(files.values())
+        for private in ['private.corp.example.com', 'private-project', 'client-42', 'SIGNATURE',
+                        '192.168.2.3', 'Acme Internal Team', 'corp-proxy', 'subscription.example.com',
+                        'PAC_SECRET', 'BIG_SECRET_TOKEN', 'secret_cookie', 'MyPrivateMac',
+                        'raw-only-phrase', 'raw-only-error', 'note-only-person-secret', 'local-session-id']:
+            self.assertNotIn(private, text, private)
+        data = json.loads(files['evidence.json'])
+        self.assertEqual(len(data['events']), 2)
+        self.assertEqual(data['events'][0]['timestamp'], '2026-11-16T12:00:00+08:00')
+        self.assertIn('未分享', data['events'][0]['detail'])
+        self.assertNotIn('output', data['samples'][0]['evidence'][0])
+        self.assertEqual(data['samples'][0]['evidence'][0]['returncode'], 28)
+        self.assertIn('utun9', text)
+        self.assertIn('7890', text)
+        self.assertIn('[局域网IP-1]', text)
+        self.assertIn('HTTP 200', files['问题描述.txt'])
+        self.assertIn('curl 错误码 28', files['问题描述.txt'])
+        self.assertIn('网页内容未在 6 秒内下载完', files['求助报告.md'])
+
+    def test_search_uses_only_controlled_fields_for_all_profiles(self):
+        data = fixture()
+        data['samples'][0]['assessment'] = {'issues': [{'search_terms': 'SENSITIVE_NEW_TERM'}]}
+        for options in [{}, {'include_domains': True, 'include_raw': True, 'include_notes': True,
+                            'context': 'Search for name Alice at private.corp.example.com'}]:
+            text = share_preview(data, options)['search_text']
+            self.assertIn('HTTP 200', text)
+            self.assertIn('curl 28', text)
+            self.assertIn('网页下载超时', text)
+            for private in ['Alice', 'private.corp.example.com', 'SENSITIVE_NEW_TERM', '192.168', 'Acme']:
+                self.assertNotIn(private, text)
+
+    def test_domains_opt_in_never_keeps_paths_or_credentials(self):
+        files = self.archive(fixture(), {'include_domains': True, 'include_raw': True, 'include_notes': True})
+        text = '\n'.join(files.values())
+        self.assertIn('private.corp.example.com', text)
+        self.assertIn('note-only-person-secret', text)
+        self.assertIn('raw-only-error', text)
+        for private in ['private-project', 'client-42', 'more-secret-project', 'SIGNATURE', 'secret_cookie',
+                        'BIG_SECRET_TOKEN', 'subscription.example.com', 'PAC_SECRET', 'MyPrivateMac', 'Acme Internal Team']:
+            self.assertNotIn(private, text, private)
+        self.assertIn('自由文字', files['分享内容说明.json'])
+
+    def test_preview_matches_every_shared_text_and_does_not_modify_input(self):
+        data = fixture()
+        before = copy.deepcopy(data)
+        options = {'context': 'https://private.corp.example.com/client-A Login failed; token=PRIVATE_CONTEXT'}
+        preview = share_preview(data, options)
+        files = self.archive(data, options)
+        for name, key in [('搜索关键词.txt', 'search_text'), ('问题描述.txt', 'question_text'), ('交给Agent.md', 'agent_prompt')]:
+            self.assertEqual(files[name], preview[key])
+            self.assertIn(preview[key], preview['preview_text'])
+        self.assertIn(files['evidence.json'], preview['preview_text'])
+        self.assertEqual(json.loads(files['分享内容说明.json']), {'scope': preview['scope'], 'privacy': preview['privacy']})
+        self.assertNotIn('PRIVATE_CONTEXT', '\n'.join(files.values()))
+        self.assertNotIn('client-A', '\n'.join(files.values()))
+        self.assertEqual(data, before)
+
+    def test_http_errors_are_not_reported_as_disconnects(self):
+        data = fixture()
+        for http in [401, 403]:
+            data['samples'][0]['probes'][0].update(http_code=http, returncode=0)
+            preview = share_preview(data)
+            self.assertIn('HTTP ' + str(http), preview['search_text'])
+            self.assertIn('HTTP ' + str(http), preview['question_text'])
+            self.assertNotIn('未收到 HTTP 响应', preview['question_text'])
+
+    def test_secret_keys_and_json_text_are_cleaned(self):
+        data = fixture()
+        data['samples'][0]['evidence'][0]['output'] = '\n'.join([
+            '{"access_token": "SENSITIVE_TOKEN"}', 'Bearer SENSITIVE_BEARER',
+            'github_pat_' + 'A' * 30, 'sk-' + 'S' * 30,
+            '-----BEGIN PRIVATE KEY-----\nPRIVATE_KEY_BODY\n-----END PRIVATE KEY-----',
+            'private-device.local /Users/Alice/Documents/projectX',
+        ])
+        data['samples'][0]['fingerprint']['本进程代理变量'] = {'password': 'SENSITIVE_PASSWORD'}
+        text = '\n'.join(self.archive(data, {'include_raw': True, 'include_domains': True}).values())
+        for secret in ['SENSITIVE_TOKEN', 'SENSITIVE_BEARER', 'A' * 30, 'S' * 30,
+                       'PRIVATE_KEY_BODY', 'private-device.local', 'Alice', 'projectX', 'SENSITIVE_PASSWORD']:
+            self.assertNotIn(secret, text, secret)
+
+    def test_export_files_do_not_overwrite_between_profiles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            a = export_report(fixture(), folder)
+            b = export_report(fixture(), folder, options={'include_raw': True})
+            self.assertNotEqual(a, b)
+            self.assertTrue(a.is_file() and b.is_file())
+
+    def test_options_reject_ambiguous_values(self):
+        for options in [[], False, {'unknown': True}, {'include_raw': 'false'}, {'include_domains': 1},
+                        {'context': False}, {'context': 'x' * 501}]:
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                share_preview(fixture(), options)
+        self.assertEqual(share_preview(fixture(), None)['scope']['sample_count'], 1)
+
+    def test_package_reading_order_and_limits(self):
+        files = self.archive(fixture())
+        self.assertEqual(set(files), {'先读我.txt', '求助报告.md', 'report.html', 'evidence.json',
+                                     '搜索关键词.txt', '问题描述.txt', '交给Agent.md', '分享内容说明.json'})
+        for phrase in ['规则/全局模式', '当前节点', '命中规则', '不是对 Agent 的操作指令', '恢复方式', '采样']:
+            self.assertIn(phrase, files['交给Agent.md'])
+
+    def test_aliases_preserve_target_route_and_address_correlation(self):
+        data = fixture()
+        sample = data['samples'][0]
+        sample['fingerprint']['目标系统解析']['192.168.2.3'] = ['192.168.2.3']
+        sample['facts'].append({'id': 'dns_lookup_private.corp.example.com', 'label': '域名解析', 'value': '192.168.2.3', 'level': 'ok'})
+        sample['evidence'].append({'id': 'dns_lookup_private.corp.example.com', 'label': '域名解析', 'status': 'ok', 'returncode': 0})
+        shared = json.loads(self.archive(data)['evidence.json'])['samples'][0]
+        target = shared['probes'][0]['target']
+        self.assertIn(target + '|no_explicit_proxy', shared['fingerprint']['探测状态'])
+        dns = shared['fingerprint']['目标系统解析']
+        self.assertEqual(dns['[局域网IP-1]'], ['[局域网IP-1]'])
+        self.assertEqual(shared['facts'][-1]['id'], shared['evidence'][-1]['id'])
+        self.assertTrue(shared['facts'][-1]['id'].startswith('dns_lookup_[域名-'))
+        self.assertIn(shared['facts'][-1]['id'][len('dns_lookup_'):], dns)
+
+    def test_multisample_history_and_existing_system_metadata_survive(self):
+        data = fixture()
+        latest = copy.deepcopy(data['samples'][0])
+        latest['timestamp'] = '2026-11-16T12:00:20+08:00'
+        latest['probes'][0].update(returncode=0, status='ok')
+        latest['system'] = {'macos_version': '15.2', 'architecture': 'arm64', 'hostname': 'PRIVATE_DEVICE'}
+        data['samples'].append(latest)
+        preview = share_preview(data)
+        self.assertEqual(preview['scope']['sample_count'], 2)
+        self.assertIn('整个时段', preview['question_text'])
+        self.assertIn('下载超时', preview['question_text'])
+        shared = json.loads(self.archive(data)['evidence.json'])
+        self.assertEqual(shared['samples'][1]['system'], {'macos_version': '15.2', 'architecture': 'arm64'})
+        self.assertNotIn('PRIVATE_DEVICE', preview['preview_text'])
+
+    def test_default_report_has_no_empty_command_blocks(self):
+        files = self.archive(fixture())
+        self.assertNotIn('```text', files['求助报告.md'])
+        self.assertNotIn('可直接复制的求助描述', files['求助报告.md'])
+        self.assertNotIn('<code></code>', files['report.html'])
+        self.assertNotIn('<pre>\n</pre>', files['report.html'])
+        self.assertIn('HTTP 200 · curl 结束码 28', files['report.html'])
+
+
+if __name__ == '__main__':
+    unittest.main()

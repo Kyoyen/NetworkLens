@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -107,6 +108,7 @@ class Manager:
         self.worker = None
         self.monitor_thread = None
         self._session_meta = {}
+        self._share_reviews = {}
         self._new_session()
 
     def _new_session(self):
@@ -311,7 +313,39 @@ class Manager:
                 error=self.error, samples=[present_sample(s) for s in self.samples[-300:]], events=self.events[-1000:],
                 sessions=self.sessions(), session_id=self.session_id, data_dir=str(self.directory)))
 
-    def export(self, session_id=None, fmt='zip'):
+    def prepare_share(self, session_id=None, options=None):
+        """Freeze the selected period so exported content matches the reviewed preview."""
+        from .report import share_preview
+        snapshot = self.history(session_id)
+        if not snapshot.get('samples'):
+            raise ValueError('请先完成一次检查，再生成搜索或求助资料。')
+        choices = copy.deepcopy({} if options is None else options)
+        preview = share_preview(snapshot, choices)
+        review_id = secrets.token_urlsafe(24)
+        with self.lock:
+            moment = time.monotonic()
+            self._share_reviews = {key: value for key, value in self._share_reviews.items()
+                                   if moment - value['created'] < 900}
+            while len(self._share_reviews) >= 4:
+                del self._share_reviews[next(iter(self._share_reviews))]
+            self._share_reviews[review_id] = dict(data=snapshot, options=choices, created=moment)
+        return {**preview, 'review_id': review_id}
+
+    def export(self, session_id=None, fmt='zip', options=None, review_id=None, reviewed=False):
+        if review_id:
+            if reviewed is not True:
+                raise ValueError('请先核对分享预览，再确认保存。')
+            with self.lock:
+                review = self._share_reviews.get(review_id)
+                if review is None or time.monotonic() - review['created'] >= 900:
+                    raise ValueError('分享预览已过期，请重新生成并核对。')
+                if session_id and session_id != review['data'].get('session_id'):
+                    raise ValueError('所选记录已改变，请重新生成分享预览。')
+                snapshot, choices = copy.deepcopy(review['data']), copy.deepcopy(review['options'])
+            return export_report(snapshot, self.directory / 'exports', fmt, choices)
+        if options:
+            raise ValueError('自定义分享内容需要先生成预览并确认。')
+        # CLI / older integrations receive the minimum-data, redacted default profile.
         return export_report(self.history(session_id), self.directory / 'exports', fmt)
 
     def close(self):

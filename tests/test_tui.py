@@ -1,7 +1,9 @@
 import curses
+import tempfile
 import unittest
+import zipfile
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from netlens.tui import TerminalUI, history_label, tui_text
 
@@ -41,6 +43,15 @@ def snapshot():
                 evidence=[dict(label="原始命令", command="example", output="点「再次检查」")])
 
 
+def safe_preview():
+    return dict(search_text="macOS curl 28 请求超时", question_text="我的 Mac 在这一时段出现请求超时，请帮助区分网络与代理问题。",
+                agent_prompt="请先读交给Agent.md，再核对结构化检查记录；缺少代理规则和 App 内部请求。",
+                preview_text="安全摘要，不含原始输出。", review_id="review-old",
+                scope=dict(started="2026-11-16T12:00:00+08:00", ended="2026-11-16T12:05:00+08:00", sample_count=3),
+                privacy=dict(included=["脱敏结构化检查与变化"], removed=["域名、路径、设备标识", "原始命令输出与备注"],
+                             warnings=["请核对问题描述再分享"]))
+
+
 class TUITest(unittest.TestCase):
     def setUp(self):
         self.screen = Screen()
@@ -48,6 +59,8 @@ class TUITest(unittest.TestCase):
         self.ui = TerminalUI(self.screen, self.manager)
         self.ui.color = lambda _: 0
         self.ui.exported = Mock()
+        self.ui.review_share = Mock(return_value=True)
+        self.manager.prepare_share.return_value = safe_preview()
 
     def text(self, state):
         return "\n".join(line for line, _ in self.ui.rows(state, 95))
@@ -65,7 +78,8 @@ class TUITest(unittest.TestCase):
         self.ui.history_data = dict(samples=[snapshot()])
         self.manager.export.return_value = Path("/tmp/old.zip")
         self.ui.action("e", dict(samples=[], session_id="live"))
-        self.manager.export.assert_called_once_with(session_id="old", fmt="zip")
+        self.manager.prepare_share.assert_called_once_with(session_id="old", options={})
+        self.manager.export.assert_called_once_with(session_id="old", fmt="zip", review_id="review-old", reviewed=True)
 
     def test_overview_is_compact_and_only_has_first_issue(self):
         state = dict(samples=[snapshot()], events=[dict(title=f"事件{i}", detail="细节", timestamp="2026-11-16T12:00:00") for i in range(10)])
@@ -73,11 +87,13 @@ class TUITest(unittest.TestCase):
         self.assertIn("优先问题", text)
         self.assertIn("example.com", text)
         self.assertIn("HTTP 403", text)
+        self.assertIn("未指定代理", text)
+        self.assertNotIn("系统/VPN", text)
         self.assertIn("事件5", text)
         self.assertIn("事件9", text)
         for excluded in ("长配置", "配置解释", "旧说明", "第二项步骤", "请求完整说明", "长检查范围", "事件4"):
             self.assertNotIn(excluded, text)
-        self.assertLess(len(text.splitlines()), 30)
+        self.assertLess(len(text.splitlines()), 32)
 
     def test_details_paginate_issues(self):
         self.ui.action("5", {})
@@ -143,6 +159,95 @@ class TUITest(unittest.TestCase):
         self.assertNotIn("带到另一台设备求助", text)
         self.ui.help_query = "不存在的完整关键词"
         self.assertIn("没有匹配内容", self.text({}))
+
+    def test_share_page_uses_safe_text_not_sample_raw_output(self):
+        data = snapshot()
+        data["evidence"][0]["output"] = "private-original.example.com secret local log"
+        self.ui.action("7", dict(samples=[data], session_id="live"))
+        text = self.text(dict(samples=[data]))
+        self.assertIn("macOS curl 28 请求超时", text)
+        self.assertIn("我的 Mac", text)
+        self.assertIn("共 3 次检查", text)
+        self.assertIn("report.html", text)
+        self.assertNotIn("private-original", text)
+        self.assertNotIn("secret local log", text)
+
+    def test_cancel_export_does_not_write(self):
+        self.ui.review_share.return_value = False
+        self.ui.action("e", dict(samples=[snapshot()], session_id="live"))
+        self.manager.prepare_share.assert_called_once_with(session_id="live", options={})
+        self.manager.export.assert_not_called()
+        self.assertIn("没有生成文件", self.ui.notice)
+
+    def test_missing_review_token_never_uses_unreviewed_export(self):
+        preview = safe_preview()
+        preview.pop("review_id")
+        self.manager.prepare_share.return_value = preview
+        with self.assertRaises(ValueError):
+            self.ui.action("e", dict(samples=[snapshot()], session_id="live"))
+        self.manager.export.assert_not_called()
+
+    def test_actual_review_dialog_requires_explicit_y(self):
+        self.screen.keys = ["\n", "\x1b"]
+        self.assertFalse(TerminalUI.review_share(self.ui, safe_preview()))
+        self.screen.keys = ["Y"]
+        self.assertTrue(TerminalUI.review_share(self.ui, safe_preview()))
+        self.assertIn("分享前核对", "\n".join(self.screen.text))
+
+    @patch("netlens.tui.subprocess.run")
+    def test_search_copy_is_explicit_and_only_uses_safe_text(self, execute):
+        self.ui.action("7", dict(samples=[snapshot()], session_id="live"))
+        execute.assert_not_called()
+        self.ui.action("s", dict(samples=[snapshot()], session_id="live"))
+        execute.assert_called_once_with(["/usr/bin/pbcopy"], input=safe_preview()["search_text"], text=True, check=True, timeout=3)
+        self.assertIn("搜索引擎", self.ui.notice)
+
+    @patch("netlens.tui.subprocess.run")
+    def test_question_copy_requires_review_and_can_be_cancelled(self, execute):
+        self.ui.page = 7
+        self.ui.review_share.return_value = False
+        self.ui.action("p", dict(samples=[snapshot()], session_id="live"))
+        execute.assert_not_called()
+        self.ui.review_share.assert_called_once_with(self.manager.prepare_share.return_value, "question_text")
+        self.ui.review_share.return_value = True
+        self.ui.action("p", dict(samples=[snapshot()], session_id="live"))
+        self.assertEqual(execute.call_args.kwargs["input"], safe_preview()["question_text"])
+        self.assertIn("协助排查的人", self.ui.notice)
+
+    def test_raw_view_and_first_use_explain_sharing_limits(self):
+        initial = self.text({})
+        self.assertIn("实际节点和 App 内部请求", initial)
+        self.ui.page = 2
+        self.assertIn("请勿直接外发", self.text(dict(samples=[snapshot()])))
+
+    def test_real_manager_report_preview_cancel_and_confirm_export(self):
+        from netlens.manager import Manager
+        with tempfile.TemporaryDirectory() as directory:
+            manager = Manager(directory, collector=lambda **_: snapshot())
+            try:
+                manager.collect()
+                manager.worker.join(timeout=3)
+                self.assertFalse(manager.busy)
+                ui = TerminalUI(self.screen, manager)
+                ui.exported = Mock()
+                ui.action("7", manager.state())
+                self.assertTrue(ui.share_preview["review_id"])
+                self.assertIn("HTTP 403", ui.share_preview["search_text"])
+                self.assertNotIn("example.com", ui.share_preview["question_text"])
+                self.screen.keys = ["\x1b"]
+                ui.action("e", manager.state())
+                self.assertEqual(list(Path(directory).glob("exports/*.zip")), [])
+                self.screen.keys = ["Y"]
+                ui.action("e", manager.state())
+                ui.exported.assert_called_once()
+                archive = Path(ui.exported.call_args.args[0])
+                self.assertTrue(archive.is_file())
+                with zipfile.ZipFile(archive) as package:
+                    self.assertIn("report.html", package.namelist())
+                    self.assertIn("交给Agent.md", package.namelist())
+                    self.assertNotIn("example.com", package.read("report.html").decode("utf-8"))
+            finally:
+                manager.close()
 
 
 if __name__ == "__main__":

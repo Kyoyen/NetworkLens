@@ -4,6 +4,7 @@
   const token = decodeURIComponent(location.hash.replace(/^#(?:token=)?/, ''));
   let state = {samples: [], events: [], sessions: []}, history = null, selectedSession = '', selectedSample = -1;
   let pending = false, pollTimer, toastTimer, lastRenderKey = '', quitting = false, refreshing = null, sessionRequest = 0, currentView = 'overview', helpCategory = '全部', lastSessionsKey = '';
+  let sharePreview=null, shareSession='', shareGeneration=0, shareGenerating=false, shareDownloading=false;
   const levelText = {ok:'已完成', warn:'需查看', error:'失败', unknown:'未确认', timeout:'超时', unavailable:'未取得', info:'信息'};
   const statusLevel = v => ['ok','warn','error'].includes(v) ? v : 'unknown';
   const stringify = v => typeof v === 'string' ? v : (v == null ? '—' : JSON.stringify(v, null, 2));
@@ -29,7 +30,7 @@
     if(window.netlensNative)document.documentElement.classList.add('native');
     try{window.webkit?.messageHandlers?.netlens?.postMessage({busy:!!(state.busy||pending),monitoring:!!state.monitoring,view:currentView,hasSamples:list(data()?.samples).length>0,modal:!!document.querySelector('dialog[open]'),contextTitle:selectedSession&&currentView==='overview'?'历史检查':''});}catch(_){}
   }
-  function showDialog(id){if(id==='export-dialog'){$('export-status').textContent='';$('export-status').classList.add('hidden');}if(!$(id).open)$(id).showModal();notifyNative();}
+  function showDialog(id){if(id==='export-dialog'){openShare();return;}if(!$(id).open)$(id).showModal();notifyNative();}
   function closeDialog(id){$(id).close();notifyNative();}
   function empty(text) {return el('p','empty',text);}
   function time(ts, full=false) {if(!ts)return '—';const d=new Date(ts);return Number.isNaN(d.getTime())?String(ts):d.toLocaleString('zh-CN',full?{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}:{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});}
@@ -61,12 +62,13 @@
   }
   function options(){return validateSettings({targets:$('targets').value,extra_proxy:$('extra-proxy').value,include_logs:$('include-logs').checked,interval:Number($('interval').value),duration:Number($('duration').value)});}
   function validateSettingsDialog(){['targets','extra-proxy'].forEach(id=>$(id).removeAttribute('aria-invalid'));try{options();$('settings-error').classList.add('hidden');return true;}catch(e){$('settings-error').textContent=e.message;$('settings-error').classList.remove('hidden');if(e.field){$(e.field).setAttribute('aria-invalid','true');$(e.field).focus();}return false;}}
-  const viewTitles={overview:'当前检查',timeline:'持续观察',history:'检查记录',evidence:'原始信息',guide:'帮助与排查'};
+  const viewTitles={overview:'当前检查',timeline:'持续观察',history:'检查记录',evidence:'原始信息',guide:'帮助与排查',share:'搜索与求助'};
   function view(name){if(!viewTitles[name])return;currentView=name;document.querySelectorAll('.view').forEach(n=>n.classList.toggle('hidden',n.id!==`view-${name}`));document.querySelectorAll('.nav').forEach(n=>{const active=n.dataset.view===name;n.classList.toggle('active',active);if(active)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});renderWorkspaceContext();notifyNative();}
   function renderWorkspaceContext(){
     $('workspace-label').textContent=selectedSession&&currentView==='overview'?'历史检查':viewTitles[currentView];
     let context='';
-    if(currentView==='guide')context='搜索本地帮助与排查方法';
+    if(currentView==='share')context='准备可搜索、可转交的检查资料';
+    else if(currentView==='guide')context='搜索本地帮助与排查方法';
     else if(currentView==='history')context='按时间回看检查与观察';
     else if(selectedSession){const current=sample();context=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录';}
     else if(currentView==='evidence')context=sample()?`采集于 ${time(sample().timestamp,true)}`:'查看系统命令和原始输出';
@@ -102,20 +104,20 @@
     $('observation-finish').classList.toggle('hidden',!hasSamples||running||!!state.busy);
     $('note-form').classList.toggle('hidden',!live||(!hasSamples&&!running));$('note').disabled=!live;$('note-form').querySelector('button').disabled=!live||pending;
     $('observation-results').classList.toggle('hidden',!hasSamples&&!list(data()?.events).length);
-    ['export-zip','export-html','export-md','copy-summary','export-toggle','workspace-export'].forEach(id=>$(id).disabled=!hasSamples);
-    $('workspace-export').classList.toggle('hidden',!hasSamples);$('monitor-dot').classList.toggle('hidden',!state.monitoring);
+    ['export-toggle','workspace-export','result-share'].forEach(id=>$(id).disabled=!hasSamples);$('result-share').classList.toggle('hidden',!hasSamples);
+    $('workspace-export').classList.toggle('hidden',!hasSamples||currentView==='share');$('monitor-dot').classList.toggle('hidden',!state.monitoring);
     $('progress-track').classList.toggle('hidden',!state.busy);
     $('run-description').textContent=running?`持续观察中，每 ${state.interval||30} 秒检查一次。`:state.busy&&live?'正在读取 Mac 网络设置并访问所填网址，通常约 20 秒完成。':'';
     $('history-banner').classList.toggle('hidden',!selectedSession||currentView==='history'||currentView==='guide');
     $('history-context').textContent=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录。';$('return-live').textContent=state.monitoring?'查看实时观察':'回到实时检查';$('background-observation').classList.toggle('hidden',!state.monitoring||currentView==='timeline'&&live);$('background-observation-text').textContent=`后台正在观察，每 ${state.interval||30} 秒检查一次。`;const samples=list(data()?.samples),older=selectedSample>=0&&selectedSample<samples.length-1;$('sample-context').classList.toggle('hidden',!older);$('sample-position').textContent=older?`正在查看第 ${selectedSample+1} / ${samples.length} 次结果`:'';$('observation-summary').textContent=`共完成 ${samples.length} 次检查，其中 ${samples.filter(s=>['warn','error'].includes(s.assessment?.level||s.summary?.level)).length} 次需查看。`;
     $('overview-nav-label').textContent='当前检查';
-    $('export-scope').textContent=selectedSession?'包含所选历史记录的全部检查、变化与备注。':'包含当前整段记录的全部检查、变化与备注。';
     $('overview-results').classList.toggle('hidden',!hasSamples);$('check-scope').classList.toggle('hidden',hasSamples);$('hero-art').classList.toggle('hidden',hasSamples);
     $('result-hero').className=`result-summary ${hasSamples?'has-result '+statusLevel(assessment?.level||current?.summary?.level):'welcome'}`;
     $('overview-title').textContent=assessment?.title||current?.summary?.title||(state.busy&&live?'正在检查这台电脑':selectedSession?'这段记录没有完成的检查':'检查这台 Mac 的网络连接');
     $('overview-detail').textContent=assessment?.explanation||(current?'下方列出了网站的 HTTP 状态码、下载结果和 Mac 网络设置。请按排查步骤核对出现错误的项目。':'读取这台 Mac 的网络设置，访问下方网址，再根据具体错误给出排查步骤。');
     $('journey-label').classList.toggle('hidden',hasSamples);
     renderWorkspaceContext();
+    renderShareControls();
     notifyNative();
   }
   function renderSessions(){
@@ -148,24 +150,11 @@
     const observed=String(issue.observed||''),targets=list(issue.targets).length?issue.targets:list(current?.probes).filter(p=>observed.includes(targetHosts([p.target])[0])).map(p=>p.target),links=el('div','step-links');
     [...new Set(targets)].forEach(target=>{const link=websiteLink(target,`打开 ${targetHosts([target])[0]} ↗`);if(link)links.append(link);});return links.childElementCount?links:null;
   }
-  function issueSearchTerms(issue,current){
-    if(typeof issue.search_terms==='string'&&issue.search_terms.trim())return issue.search_terms.trim();
-    const targets=list(issue.targets),observed=String(issue.observed||''),probes=list(current?.probes).filter(p=>targets.includes(p.target)||observed.includes(targetHosts([p.target])[0]));
-    const terms=['macOS',issue.help_query];
-    probes.forEach(p=>{terms.push(targetHosts([p.target])[0]);if(Number(p.http_code))terms.push(`HTTP ${Number(p.http_code)}`);const code=Number.isFinite(p.returncode)?p.returncode:list(current?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`)?.returncode;if(Number.isFinite(code)&&code!==0)terms.push(`curl ${code}`);});
-    return [...new Set(terms.filter(Boolean))].join(' ');
-  }
-  async function copySearchTerms(text,button){
-    let copied=false;
-    if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);copied=true;}catch(_){}}
-    if(!copied){const area=el('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';document.body.append(area);area.focus();area.select();try{copied=document.execCommand('copy');}finally{area.remove();button.focus();}}
-    toast(copied?'搜索关键词已复制，可粘贴到搜索引擎或提问内容中。':'复制未成功，请选中搜索关键词，按 ⌘C 复制。');
-  }
   function renderAssessment(current){
     const assessment=current?.assessment,root=$('assessment-issues'),checks=$('assessment-checks');root.replaceChildren();checks.replaceChildren();
     const fallback=list(current?.findings).filter(f=>f.level!=='info').map((f,i)=>({id:`legacy-${i}`,title:f.title,level:f.level,observed:f.evidence,meaning:f.explanation,steps:[{action:f.next_step,expected:'按说明复查后，点击「再次检查」对照结果。'}],help_query:f.search}));
     const issues=list(assessment?.issues).length?assessment.issues:fallback.length?fallback:[{id:'app_check',title:'回到发生问题的 App，重试原来的操作',level:'info',observed:'本轮检查由 curl 访问所填网址，没有使用 App 的登录账号。',meaning:'浏览器与 App 可能使用不同的代理设置和服务地址。请按实际功能继续验证。',steps:[{action:'在浏览器打开同一网址，再回到原来的 App 重试发生故障的操作。',expected:'如果网页可用而 App 失败，优先查看 App 的代理设置、登录状态和具体错误。'},{action:'如果问题偶尔出现，打开“持续观察”并开始；故障发生时，填写 App 名称、操作和报错，再点击“保存备注”。',expected:'查看故障前后的检查时间点，确认哪些网站同时连接失败。'}],help_query:'App'}];
-    issues.forEach((issue,index)=>{const card=el('details',`action-card ${statusLevel(issue.level)}`);if(index===0)card.open=true;const sum=el('summary'),number=el('span','action-number',String(index+1).padStart(2,'0')),heading=el('div');heading.append(el('h3','',issue.title||'继续排查'),el('p','',stringify(issue.observed||'')));sum.append(number,heading,icon('chevron'));const body=el('div','action-body');if(issue.meaning)body.append(el('p','meaning',issue.meaning));const steps=el('ol','action-steps');list(issue.steps).forEach((step,stepIndex)=>{const li=el('li');li.append(el('strong','',step.action||''));if(stepIndex===0){const links=issueTargetLinks(issue,current);if(links)li.append(links);}if(step.expected)li.append(el('p','',step.expected));steps.append(li);});body.append(steps);const controls=el('div','issue-actions');if(index===0&&list(current?.probes).length&&list(current.probes).every(p=>!p.http_code)){const exportButton=el('button','secondary-button','导出资料给其他设备');exportButton.addEventListener('click',()=>showDialog('export-dialog'));controls.append(exportButton);}if(index===0){const observe=el('button','secondary-button','持续观察');observe.addEventListener('click',()=>view('timeline'));controls.append(observe);}if(issue.help_query){const help=el('button','text-button','查看相关帮助');help.addEventListener('click',()=>openHelp(issue.help_query));controls.append(help);}body.append(controls);const terms=issueSearchTerms(issue,current),search=el('div','issue-search'),copy=el('button','text-button','复制');copy.setAttribute('aria-label','复制搜索关键词');copy.addEventListener('click',()=>copySearchTerms(terms,copy));search.append(el('span','','搜索关键词'),el('code','',terms),copy);body.append(search);card.append(sum,body);root.append(card);});
+    issues.forEach((issue,index)=>{const card=el('details',`action-card ${statusLevel(issue.level)}`);if(index===0)card.open=true;const sum=el('summary'),number=el('span','action-number',String(index+1).padStart(2,'0')),heading=el('div');heading.append(el('h3','',issue.title||'继续排查'),el('p','',stringify(issue.observed||'')));sum.append(number,heading,icon('chevron'));const body=el('div','action-body');if(issue.meaning)body.append(el('p','meaning',issue.meaning));const steps=el('ol','action-steps');list(issue.steps).forEach((step,stepIndex)=>{const li=el('li');li.append(el('strong','',step.action||''));if(stepIndex===0){const links=issueTargetLinks(issue,current);if(links)li.append(links);}if(step.expected)li.append(el('p','',step.expected));steps.append(li);});body.append(steps);const controls=el('div','issue-actions');if(index===0&&list(current?.probes).length&&list(current.probes).every(p=>!p.http_code)){const exportButton=el('button','secondary-button','导出资料给其他设备');exportButton.addEventListener('click',()=>showDialog('export-dialog'));controls.append(exportButton);}if(index===0){const observe=el('button','secondary-button','持续观察');observe.addEventListener('click',()=>view('timeline'));controls.append(observe);}if(issue.help_query){const help=el('button','text-button','查看相关帮助');help.addEventListener('click',()=>openHelp(issue.help_query));controls.append(help);}body.append(controls);const search=el('div','issue-search'),prepare=el('button','text-button','生成可分享的搜索词');prepare.addEventListener('click',openShare);search.append(el('span','','需要进一步检索？先生成不含网址和身份信息的关键词。'),prepare);body.append(search);card.append(sum,body);root.append(card);});
     const checkItems=list(assessment?.checks);checkItems.forEach(c=>{const item=el('div',`check-item ${statusLevel(c.status)}`),header=el('div');header.append(el('span','check-dot'),el('strong','',c.label||c.id),el('span','check-status',c.status_text||levelText[c.status]||'未确认'));item.append(header,el('p','',c.detail||levelText[c.status]||'未确认'));checks.append(item);});$('assessment-checks').parentElement.classList.toggle('hidden',!checkItems.length);
     $('assessment-scope').textContent='已检查的项目';$('scope-detail').textContent=assessment?.scope||'读取 Mac 网络设置，使用 curl 下载所填网址的内容。curl 没有使用你的浏览器登录状态。未指定代理的请求仍可能经过系统 VPN；App 内的登录、通话和上传需要另外验证。';
   }
@@ -190,21 +179,82 @@
       button.addEventListener('click',()=>{const open=detailRow.classList.toggle('hidden')===false;button.setAttribute('aria-expanded',String(open));button.title=open?'收起测试详情':'查看测试详情';button.setAttribute('aria-label',`${open?'收起':'展开'} ${host} 的测试详情`);});root.append(row,detailRow);
     });
   }
-  function renderFindings(items){const all=list(items),hasAssessment=list(sample()?.assessment?.issues).length>0,issues=all.filter(f=>f.level!=='info'&&!/默认流量入口经过隧道/.test(f.title||'')&&(!hasAssessment||!/指定本机代理后收到 HTTP|部分网站测试失败|部分网站返回 HTTP/.test(f.title||'')));const root=$('findings');root.replaceChildren();root.closest('.additional-findings').classList.toggle('hidden',!issues.length);$('finding-count').textContent=issues.length?`${issues.length} 项`:'';if(!issues.length)return;issues.forEach(f=>{const row=el('details',`finding ${statusLevel(f.level)}`),sum=el('summary');sum.append(el('span','finding-title',f.title),el('span','finding-evidence',stringify(f.evidence)));const body=el('div','finding-body');[['检查结果',f.evidence],['可能原因',f.explanation],['排查建议',f.next_step]].forEach(([label,value])=>{if(value){const p=el('p');p.append(el('b','',`${label}：`),document.createTextNode(stringify(value)));body.append(p);}});if(f.search){const p=el('div','finding-search','搜索词：');p.append(el('code','',stringify(f.search)));body.append(p);}row.append(sum,body);root.append(row);});}
+  function renderFindings(items){const all=list(items),hasAssessment=list(sample()?.assessment?.issues).length>0,issues=all.filter(f=>f.level!=='info'&&!/默认流量入口经过隧道/.test(f.title||'')&&(!hasAssessment||!/指定本机代理后收到 HTTP|部分网站测试失败|部分网站返回 HTTP/.test(f.title||'')));const root=$('findings');root.replaceChildren();root.closest('.additional-findings').classList.toggle('hidden',!issues.length);$('finding-count').textContent=issues.length?`${issues.length} 项`:'';if(!issues.length)return;issues.forEach(f=>{const row=el('details',`finding ${statusLevel(f.level)}`),sum=el('summary');sum.append(el('span','finding-title',f.title),el('span','finding-evidence',stringify(f.evidence)));const body=el('div','finding-body');[['检查结果',f.evidence],['可能原因',f.explanation],['排查建议',f.next_step]].forEach(([label,value])=>{if(value){const p=el('p');p.append(el('b','',`${label}：`),document.createTextNode(stringify(value)));body.append(p);}});if(f.search){const b=el('button','text-button','生成可分享的搜索词');b.addEventListener('click',openShare);body.append(b);}row.append(sum,body);root.append(row);});}
   function renderTimeline(items,samples){const strip=$('sample-strip');strip.replaceChildren();samples.forEach((s,i)=>{const b=el('button',`sample-tick ${statusLevel(s.summary?.level)}${selectedSample===i||(selectedSample===-1&&i===samples.length-1)?' selected':''}`);b.title=`${time(s.timestamp)} · ${s.assessment?.title||s.summary?.title||'检查记录'}`;b.textContent=time(s.timestamp).slice(0,5);b.setAttribute('aria-label',b.title);b.addEventListener('click',()=>{selectedSample=i;render(true);view('overview');});strip.append(b);});$('timeline-range').textContent=samples.length?`${time(samples[0].timestamp)} — ${time(samples[samples.length-1].timestamp)}`:'尚无记录';$('timeline-hint').classList.toggle('hidden',!samples.length);$('observation-latest').classList.toggle('hidden',!samples.length);$('observation-latest').textContent=samples.length?`最近一次：${samples[samples.length-1].summary?.title||'检查已完成'}`:'';$('observation-counts').textContent=`${samples.length} 次检查 · ${items.length} 条变化与备注`;const root=$('timeline');root.replaceChildren();if(!items.length){root.append(empty('尚未记录到网络设置变化或故障备注。'));return;}items.slice().reverse().forEach(e=>{const row=el('div','timeline-item'),content=el('div');const eventTitle=e.title==='人工标记'?'故障备注':e.title||'记录';let detail=stringify(e.detail);if(e.title==='开始观察')detail=detail.replace(/目标间隔 (\d+) 秒，最长 (\d+) 秒；.*$/,(_,interval,duration)=>`每 ${interval} 秒检查一次，计划观察 ${Number(duration)/60} 分钟。`);content.append(el('strong','',eventTitle),el('p','',detail));row.append(el('time','',time(e.timestamp)),content);root.append(row);});}
   function evidenceMatches(e,query,onlyProblems){const searchable=[e.label,e.id,Array.isArray(e.command)?e.command.join(' '):e.command,e.output,e.error].join(' ').toLowerCase();return (!query||searchable.includes(query.toLowerCase()))&&(!onlyProblems||e.status!=='ok'||Number(e.returncode)>0);}
   function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('details','evidence-item'),sum=el('summary','',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);d.append(sum,meta,pre);if(query)d.open=true;root.append(d);});}
   function render(force=false){renderControls();renderSessions();const current=sample(),samples=list(data()?.samples),events=list(data()?.events);const key=JSON.stringify([selectedSession,selectedSample,samples.length,current?.timestamp,events.length,state.error]);if(!force&&key===lastRenderKey)return;lastRenderKey=key;$('sample-time').textContent=current?`${selectedSample>=0?'选中检查 · ':''}${time(current.timestamp,true)}${Number.isFinite(current.duration_ms)?` · 耗时 ${(current.duration_ms/1000).toFixed(1)} 秒`:''}`:'';$('evidence-time').textContent=current?time(current.timestamp,true):'';$('status-symbol').className=`status-symbol ${statusLevel(current?.assessment?.level||current?.summary?.level)}`;renderFacts(current?.facts);renderProbes(current?.probes);renderFindings(current?.findings);renderHeroTargets(current);renderAssessment(current);renderTimeline(events,samples);renderEvidence(current?.evidence);}
   async function refresh(){if(quitting)return;if(refreshing)return refreshing;clearTimeout(pollTimer);refreshing=(async()=>{try{const next=await api('/api/state');if(!next||typeof next!=='object')throw new Error('本地工具返回了空状态。');state=next;$('connection-status').textContent='';error(state.error||'');render();}catch(e){error(`无法读取本地工具：${e.message} 已有结果仍可查看；如果工具已退出，请重新启动。`);$('connection-status').textContent='本地连接中断';}finally{refreshing=null;if(!quitting)pollTimer=setTimeout(refresh,2000);}})();return refreshing;}
   async function action(path,body,message){if(pending)return false;pending=true;renderControls();try{await api(path,body);error('');if(message)toast(message);await refresh();return true;}catch(e){error(e.message);return false;}finally{pending=false;renderControls();}}
-  async function start(kind){try{$('settings-error').classList.add('hidden');const config=options();selectedSession='';history=null;selectedSample=-1;view(kind==='start'?'timeline':'overview');render(true);await action(`/api/${kind}`,config,kind==='start'?'已开始观察。':'已开始检查。');}catch(e){$('settings-error').textContent=e.message;$('settings-error').classList.remove('hidden');showDialog('settings');}}
-  async function loadSession(id){const request=++sessionRequest;try{const result=id?await api(`/api/session?id=${encodeURIComponent(id)}`):null;if(request!==sessionRequest)return;history=id?{...(result||{}),samples:list(result?.samples),events:list(result?.events)}:null;selectedSession=id;selectedSample=-1;render(true);return true;}catch(e){if(request!==sessionRequest)return;error(e.message);return false;}}
-  async function download(format){const button=$(`export-${format}`);button.disabled=true;try{const id=selectedSession||state.session_id;const blob=await api(`/api/export?session=${encodeURIComponent(id||'')}&format=${format}`,undefined,true);const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=`NetworkLens-${id||'report'}.${format}`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);const message=window.netlensNative?'请选择保存位置。':'下载已发起，请在浏览器下载列表中确认文件。';$('export-status').textContent=message;$('export-status').classList.remove('hidden');}catch(e){closeDialog('export-dialog');error(`导出失败：${e.message}`);}finally{button.disabled=false;}}
-  async function copySummary(){try{const id=selectedSession||state.session_id,blob=await api(`/api/export?session=${encodeURIComponent(id||'')}&format=md`,undefined,true),report=await blob.text(),text=`我在 macOS 上遇到了网络问题。\n具体应用 / 操作：[请补充]\n异常现象与发生时间：[请补充]\n最近调整过的设置：[请补充；没有则写无]\n请根据以下采集结果区分事实与可能原因，并给出逐步排查建议。\n\n${report}`;let copied=false;if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);copied=true;}catch(_){/* Web views may require a synchronous copy fallback. */}}if(!copied){const area=el('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';$('export-dialog').append(area);area.focus();area.select();try{copied=document.execCommand('copy');}finally{area.remove();}}if(!copied)throw new Error('浏览器不允许复制，请下载文字报告。');$('export-status').textContent='报告已复制。请补充 App 名称、操作步骤、报错和时间，再发送给协助者。';$('export-status').classList.remove('hidden');}catch(e){closeDialog('export-dialog');error(`复制失败：${e.message}`);}}
+  async function start(kind){try{invalidateShare();$('settings-error').classList.add('hidden');const config=options();selectedSession='';history=null;selectedSample=-1;view(kind==='start'?'timeline':'overview');render(true);await action(`/api/${kind}`,config,kind==='start'?'已开始观察。':'已开始检查。');}catch(e){$('settings-error').textContent=e.message;$('settings-error').classList.remove('hidden');showDialog('settings');}}
+  async function loadSession(id){const request=++sessionRequest;try{const result=id?await api(`/api/session?id=${encodeURIComponent(id)}`):null;if(request!==sessionRequest)return;if(id!==selectedSession)invalidateShare();history=id?{...(result||{}),samples:list(result?.samples),events:list(result?.events)}:null;selectedSession=id;selectedSample=-1;render(true);return true;}catch(e){if(request!==sessionRequest)return;error(e.message);return false;}}
+  function shareActionAllowed(preview,reviewed,kind){return !!preview?.review_id&&(kind==='search'||reviewed===true);}
+  function shareResponseCurrent(request,currentRequest,session,currentSession){return request===currentRequest&&session===currentSession;}
+  function shareSource(){return selectedSession||state.session_id||'';}
+  function shareOptions(){return {include_domains:$('share-domains').checked,include_notes:$('share-notes').checked,include_raw:$('share-raw').checked,context:$('share-context').value.trim()};}
+  function invalidateShare(){
+    sharePreview=null;shareSession='';shareGeneration++;shareGenerating=false;$('share-reviewed').checked=false;
+    ['share-search-text','share-question-text','share-agent-text','share-preview-text'].forEach(id=>$(id).value='');
+    $('export-status').classList.add('hidden');$('share-error').classList.add('hidden');$('share-after-export').classList.add('hidden');$('share-ready').classList.add('hidden');
+  }
+  function renderShareControls(){
+    if(sharePreview&&shareSession!==shareSource())invalidateShare();
+    const count=list(data()?.samples).length,ready=!!sharePreview,reviewed=$('share-reviewed').checked;
+    $('share-empty').classList.toggle('hidden',!!count);$('share-builder').classList.toggle('hidden',!count);$('share-ready').classList.toggle('hidden',!ready);
+    $('share-source').textContent=count?`${selectedSession?'所选历史记录':'当前记录'} · ${count} 次检查`:'';
+    $('share-generate').disabled=!count||shareGenerating;$('share-generate').textContent=shareGenerating?'正在生成…':ready?'重新生成资料':'生成并预览资料';
+    $('share-pending').textContent=shareGenerating?'仅在本机处理，正在隐藏身份信息。':ready?'修改内容后需要重新生成和核对。':'生成资料不会发送到互联网。';
+    $('copy-search').disabled=!shareActionAllowed(sharePreview,reviewed,'search');
+    ['copy-summary','copy-agent','export-zip','export-html','export-md'].forEach(id=>$(id).disabled=!shareActionAllowed(sharePreview,reviewed,'support')||(id.startsWith('export-')&&shareDownloading));
+    $('share-review-required').classList.toggle('hidden',reviewed);
+    const newData=ready&&count>Number(sharePreview.scope?.sample_count||0);$('share-new-data').classList.toggle('hidden',!newData);
+    $('share-new-data').textContent=newData?'这段记录又有新的检查结果。本次预览和导出保持生成时的内容；要加入新结果，请点击“重新生成资料”并再次核对。':'';
+  }
+  function openShare(){view('share');renderControls();}
+  async function generateShare(){
+    if(shareGenerating)return;invalidateShare();const request=++shareGeneration,session=shareSource();
+    shareGenerating=true;$('share-error').classList.add('hidden');renderShareControls();
+    try {
+      const result=await api('/api/share-preview',{session,options:shareOptions()});
+      if(!shareResponseCurrent(request,shareGeneration,session,shareSource()))return;
+      if(!result?.review_id)throw new Error('没有生成有效的资料，请重新生成。');
+      sharePreview=result;shareSession=session;
+      $('share-search-text').value=String(result.search_text||'');$('share-question-text').value=String(result.question_text||'');$('share-agent-text').value=String(result.agent_prompt||'');$('share-preview-text').value=String(result.preview_text||'');
+      const scope=result.scope||{};$('export-scope').textContent=`本次资料：${time(scope.started,true)} 至 ${time(scope.ended,true)} · 共 ${scope.sample_count||0} 次检查。包含这整段记录；后续新结果需重新生成后加入。`;
+      [['share-included','included'],['share-removed','removed'],['share-warnings','warnings']].forEach(([id,key])=>{$(id).replaceChildren(...list(result.privacy?.[key]).map(text=>el('li','',stringify(text))));});
+      $('share-ready').classList.remove('hidden');if(currentView==='share')$('share-ready').scrollIntoView({block:'start'});toast('资料已生成。关键词可直接复制；发送问题描述或 ZIP 前，请核对预览。');
+    }catch(e){if(request===shareGeneration){$('share-error').textContent=`生成失败：${e.message}`;$('share-error').classList.remove('hidden');}}
+    finally{if(request===shareGeneration)shareGenerating=false;renderShareControls();}
+  }
+  async function copyShare(kind){
+    if(!shareActionAllowed(sharePreview,$('share-reviewed').checked,kind))return;
+    const field={search:'search_text',question:'question_text',agent:'agent_prompt'}[kind],text=String(sharePreview[field]||'');
+    let copied=false;
+    try {
+      if(navigator.clipboard&&window.isSecureContext){try{await navigator.clipboard.writeText(text);copied=true;}catch(_){}}
+      if(!copied){const area=el('textarea');area.value=text;area.style.position='fixed';area.style.opacity='0';document.body.append(area);area.focus();area.select();try{copied=document.execCommand('copy');}finally{area.remove();}}
+      if(!copied)throw new Error('请选中预览中的文字，按 ⌘C 复制。');
+      const message={search:'关键词已复制。粘贴到搜索引擎；请勿一并粘贴原始日志。',question:'问题描述已复制。可粘贴给协助者；需要详细参数时，再附上求助 ZIP。',agent:'Agent 提示词已复制。上传求助 ZIP 后粘贴，让对方先读“交给Agent.md”。'}[kind];
+      toast(message);$('export-status').textContent=message;$('export-status').classList.remove('hidden');
+    }catch(e){toast(`复制未完成：${e.message}`);}
+  }
+  async function download(format){
+    if(shareDownloading||!shareActionAllowed(sharePreview,$('share-reviewed').checked,'support'))return;
+    const review=sharePreview.review_id,request=shareGeneration,session=shareSession;shareDownloading=true;renderShareControls();
+    try {
+      const blob=await api(`/api/export?review=${encodeURIComponent(review)}&reviewed=1&format=${format}`,undefined,true);
+      if(request!==shareGeneration||review!==sharePreview?.review_id||!$('share-reviewed').checked)return;
+      const url=URL.createObjectURL(blob),a=el('a');a.href=url;a.download=`NetworkLens-${session||'report'}.${format}`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+      $('export-status').textContent=window.netlensNative?'请选择保存位置；保存完成后按下方步骤核对和转交。':'下载已发起，请在浏览器下载列表确认文件；保存完成后按下方步骤使用。';$('export-status').classList.remove('hidden');$('share-after-export').classList.remove('hidden');
+    }catch(e){if(request===shareGeneration){$('export-status').textContent=`导出未完成：${e.message} 如预览已过期，请重新生成并核对。`;$('export-status').classList.remove('hidden');}}
+    finally{shareDownloading=false;renderShareControls();}
+  }
   document.querySelectorAll('[data-icon]').forEach(node=>node.append(icon(node.dataset.icon)));
   document.querySelectorAll('dialog').forEach(dialog=>{dialog.addEventListener('close',notifyNative);dialog.addEventListener('cancel',()=>setTimeout(notifyNative,0));});
   if(window.netlensNative)document.documentElement.classList.add('native');
   const helpArticles=[
+  {title:'如何搜索，怎样把 ZIP 交给其他 Agent',category:'记录与分享',keywords:'搜索 求助 交接 交给Agent AI 提示词 ZIP 导出',paras:['完成检查或选取历史记录后，打开“搜索与求助”，补充实际失败的 App、操作、时间和现象，再生成资料。','搜索关键词可以直接粘贴到搜索引擎；问题描述适合发给论坛、朋友或 AI。默认关键词不带网址、IP 和手写内容。','核对分享内容后保存 ZIP，解压并打开 report.html 查看。向其他 Agent 上传这个 ZIP，并粘贴应用生成的 Agent 提示词，让它先读交给Agent.md，再结合时间线和证据提出步骤。','保存的资料只包含生成预览时已有的检查。持续观察有新结果时，重新生成后再核对和导出。']},
+  {title:'哪些网络信息属于私密内容，分享前怎样核对',category:'记录与分享',keywords:'隐私 安全 密码 订阅 链接 token Cookie 凭据 私密 分享 明文',paras:['密码、验证码、Cookie、访问令牌和代理订阅链接可能被用于登录账号或使用你的服务。请勿填写在问题描述中，也不要上传到论坛、搜索引擎或其他 AI。','IP 地址、公司内网域名、设备名称、邮箱、用户目录和手写备注可能识别个人或组织。资料默认隐藏域名及标识，不附备注或原始命令输出；需要时逐项选择。','自动清理不能识别所有人名、业务内容和自由文本。生成后逐项检查问题描述与完整预览；发现私人内容时，取消相应选项或修改补充说明，再重新生成。','“原始信息”页面显示本机原文。不要直接截图或复制全部原始日志外发；应使用已预览的导出文件。发给 AI 也属于向外分享。']},
   {title:'连接关闭或接收数据中断（curl 52 / curl 56）',category:'网站与应用',keywords:'连接关闭 连接中断 接收失败 curl 52 curl 56',paras:['curl 52 表示连接建立后，对方没有返回 HTTP 状态码就关闭了连接；curl 56 表示接收服务器数据时发生错误。','点击本条结果中的网址，在浏览器打开并记录具体提示。使用代理时，打开代理软件的日志，查找同一域名和时间附近的连接关闭或传输错误。','再次检查后，对照其他网址：多个网址同时中断时核对本机网络和代理连接；仅一个网址反复失败时，核对该网站及其代理规则。']},
   {
     "title": "第一次使用：从检查到排查",
@@ -381,9 +431,9 @@
     "category": "记录与分享",
     "keywords": "分享 导出 ZIP 报告 搜索 隐私 脱敏",
     "paras": [
-      "问题卡中的“搜索关键词”保留域名和错误码。点击“复制”，可粘贴到搜索引擎或其他设备的提问内容中；帮助页的搜索只查本机内置文章，不访问互联网。",
-      "点击“导出资料” → “保存求助包”，选择保存位置。ZIP 内包含网页报告、文字报告和检查数据；解压后打开 report.html，即可离线阅读。",
-      "导出会将 IP 地址、MAC 地址等信息替换为代号。分享前仍需检查公司域名、网络名称和你写入的备注；发送时补充具体 App、故障操作和发生时间。原始本机记录保留原数据，可通过“打开记录文件夹”查看。"
+      "从问题卡或侧栏打开“搜索与求助”，生成不含网址、IP 和自由文本的搜索关键词，再粘贴到搜索引擎。帮助页的搜索只查本机内置文章，不访问互联网。",
+      "在“搜索与求助”生成资料，检查完整预览并勾选确认后，点击“保存求助 ZIP”。ZIP 内含网页报告、检查数据和交接说明；解压后打开 report.html 核对，再将 ZIP 与 Agent 提示词交给协助者。",
+      "默认隐藏域名和设备标识，并排除原始输出、手写备注。IP 和 MAC 等以代号关联；确需保留域名、备注或原始输出时，请逐项勾选并检查完整预览。原始本机记录仍留在本机，请勿直接转发。"
     ]
   }
 ];
@@ -427,23 +477,23 @@
   async function returnLive(){await loadSession('');view(state.monitoring?'timeline':'overview');renderControls();}$('return-live').addEventListener('click',returnLive);$('view-live-observation').addEventListener('click',returnLive);$('return-records').addEventListener('click',()=>{view('history');renderControls();});$('latest-sample').addEventListener('click',()=>{selectedSample=-1;render(true);});
   $('note-form').addEventListener('submit',async e=>{e.preventDefault();const text=$('note').value.trim();if(!text){$('note-error').textContent='请输入发生的问题再保存，例如 App 名称、操作和报错。';$('note-error').classList.remove('hidden');$('note').focus();return;}$('note-error').classList.add('hidden');const saved=await action('/api/note',{text},'备注已保存。');if(saved)$('note').value='';});
   ['zip','html','md'].forEach(format=>$(`export-${format}`).addEventListener('click',()=>download(format)));
-  $('copy-summary').addEventListener('click',copySummary);
+  $('copy-summary').addEventListener('click',()=>copyShare('question'));$('copy-search').addEventListener('click',()=>copyShare('search'));$('copy-agent').addEventListener('click',()=>copyShare('agent'));$('share-generate').addEventListener('click',generateShare);$('share-reviewed').addEventListener('change',renderShareControls);$('share-privacy-help').addEventListener('click',()=>openHelp('隐私'));$('result-share').addEventListener('click',openShare);['share-domains','share-notes','share-raw','share-context'].forEach(id=>$(id).addEventListener(id==='share-context'?'input':'change',()=>{invalidateShare();renderShareControls();}));
   $('evidence-search').addEventListener('input',()=>renderEvidence(sample()?.evidence));$('evidence-problems').addEventListener('change',()=>renderEvidence(sample()?.evidence));$('evidence-clear').addEventListener('click',()=>{$('evidence-search').value='';$('evidence-problems').checked=false;renderEvidence(sample()?.evidence);$('evidence-search').focus();});
   ['open-folder','export-open-folder'].forEach(id=>$(id).addEventListener('click',()=>action('/api/open-folder',{},'已请求打开记录文件夹。')));
   $('quit').addEventListener('click',async()=>{try{await api('/api/quit',{});quitting=true;clearTimeout(pollTimer);$('connection-status').textContent='工具已退出';toast('工具已退出，记录保存在本机。');document.querySelectorAll('button').forEach(b=>b.disabled=true);}catch(e){error(e.message);}});
   window.netlensCommand=function(command){
     if(!token||quitting)return;
     if(command==='find'){if(currentView==='history')$('history-search').focus();else if(currentView==='guide')$('help-search').focus();else{view('evidence');renderControls();$('evidence-search').focus();}return;}
-    if(['overview','timeline','history','evidence','guide'].includes(command)){view(command);renderControls();return;}
+    if(['overview','timeline','history','evidence','guide','share'].includes(command)){view(command);renderControls();return;}
     if(command==='collect'&&!pending&&!state.busy&&!state.monitoring)return start('collect');
     if(command==='observe'&&!pending){if(state.monitoring)return action('/api/stop',{},'已停止定时检查；当前正在执行的检查会完成并保存。');view('timeline');return;}
     if(command==='settings')showDialog('settings');
     if(command==='export')showDialog('export-dialog');
   };
   window.netlensDownloadStatus=function(status,filename){
-    const message=status==='saved'?(String(filename||'').endsWith('.zip')?'求助包已保存。解压后打开 report.html 查看报告；检查内容后再发送给他人。':'报告已保存。请先检查内容，再转交求助。'):status==='cancelled'?'已取消保存，记录仍保留在本机。':'保存失败，请重新导出或选择其他保存位置。';
-    $('export-status').textContent=message;$('export-status').classList.remove('hidden');
-    if(!$('export-dialog').open)toast(message);
+    const message=status==='saved'?`已保存 ${String(filename||'求助资料')}。先解压核对报告，再将 ZIP 与 Agent 提示词一起交给协助者。`:status==='cancelled'?'已取消保存，没有生成本次下载文件；检查记录仍保留在本机。':'保存失败，请重新导出或选择其他保存位置。';
+    $('export-status').textContent=message;$('export-status').classList.remove('hidden');$('share-after-export').classList.toggle('hidden',status!=='saved');
+    if(currentView!=='share')toast(message);
   };
   notifyNative();
   if(!token){error('缺少本地访问凭证，请通过工具的启动入口打开界面。');$('connection-status').textContent='缺少访问凭证';document.querySelectorAll('button').forEach(b=>{if(!b.dataset.view&&!b.dataset.close)b.disabled=true;});}else refresh();

@@ -6,9 +6,11 @@ configuration changes are performed by this view.
 from __future__ import annotations
 
 import curses
+import json
 import locale
 import math
 import re
+import subprocess
 import unicodedata
 from typing import Any
 from urllib.parse import urlsplit
@@ -87,11 +89,41 @@ def clock(value: Any) -> str:
     return text[11:19] if "T" in text and len(text) >= 19 else text
 
 
+def readable(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        return "；".join(readable(item) for item in value)
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, indent=2)
+    return str(value or "未提供")
+
+
+def share_sections(preview: dict[str, Any], include_preview: bool = False) -> list[tuple[str, str]]:
+    privacy = preview.get("privacy") or {}
+    scope = preview.get("scope")
+    if isinstance(scope, dict):
+        scope = f"{scope.get('started') or '起始时间未记录'} 至 {scope.get('ended') or '结束时间未记录'}，共 {scope.get('sample_count', 0)} 次检查。"
+    sections = [
+        ("短搜索词 · S 复制", readable(preview.get("search_text"))),
+        ("问题描述 · P 复制", readable(preview.get("question_text"))),
+        ("交给其他 Agent · A 复制", readable(preview.get("agent_prompt"))),
+        ("本次分享范围", readable(scope)),
+        ("包含的信息", readable(privacy.get("included"))),
+        ("已隐藏或排除", readable(privacy.get("removed"))),
+    ]
+    if privacy.get("warnings"):
+        sections.append(("分享前需要核对", readable(privacy["warnings"])))
+    if include_preview and preview.get("preview_text"):
+        sections.append(("实际分享内容预览", readable(preview["preview_text"])))
+    return sections
+
+
 HELP = [
     ("先做一次检查", "按 C 开始，通常需要几秒到二十秒。工具会读取这台 Mac 的网络设置，并访问检查设置中的网址。检查结果显示网页能否下载、失败在哪一步；登录、聊天、上传等功能请回到原来的应用中重试。检查不会修改网络设置，等待期间可以查看上次结果。"),
     ("观察一个时段", "按 M 开始，每 30 秒检查一次，默认持续 10 分钟。按 4 可调整频率和时长；观察期间按 M 停止。当前正在进行的检查可能要等到超时后才结束。"),
     ("记下你做过的操作", "按 N，输入例如‘11:20 切换到手机热点’。把真实操作与自动记录的变化放在同一时间线上，能帮助判断异常从哪里开始。"),
-    ("带到另一台设备求助", "按 E 导出当前会话的脱敏 ZIP。屏幕会显示保存路径。可通过 AirDrop、U 盘或其他方式转移；导出本身不会上传。发送前仍应查看报告，确认没有不希望公开的内容。"),
+    ("搜索与求助", "按 7 查看自动整理的短搜索词和问题描述。按 S 复制搜索词，在有网的设备上粘贴到搜索引擎；按 P 复制问题描述，补上故障 App、实际操作和报错。默认文本隐藏域名、路径和设备标识。复制仅在按键后发生，不会联网发送。"),
+    ("带到另一台设备求助", "按 E 先查看分享预览、内容范围和隐私说明；确认后按 Y 保存 ZIP，Esc 取消。解压后先用浏览器打开 report.html 检查内容，再传输 ZIP。交给其他 Agent 时请它先读「交给Agent.md」。默认包不含原始命令输出和人工备注；本机第 2 页的原文不要直接外发。"),
+    ("检查范围与缺失信息", "可采集本机接口、路由、DNS、系统代理、可见 VPN 状态和所选网址的请求结果，并记录变化。未采集代理软件的完整规则、实际节点配置、App 内部请求、账号登录状态或数据包内容。系统代理和路由信息不能独立证明某个 App 使用了哪个出口；这些缺口应在求助时明确说明。"),
     ("查看以前的记录", "按 H 打开历史记录，上下键选择、Enter 查看。历史模式显示这段记录的最后一次检查及已记录的变化；按 E 导出整段记录的全部检查。按 L 返回实时；按 C 也会返回实时并发起新检查。历史查看不会停止后台观察。"),
     ("网络接口", "Wi-Fi、以太网和 VPN 都会建立接口。en0 等通常是物理接口，utun 是虚拟隧道。接口存在或处于 active 状态，不等于已经能访问互联网。"),
     ("路由与 TUN", "路由告诉系统从哪里发出数据。默认路由经过 utun 时，关闭系统代理开关后，流量仍可能进入 VPN 或代理隧道。‘未指定代理’测试也不能绕过操作系统的隧道。"),
@@ -100,7 +132,7 @@ HELP = [
     ("HTTP 401 / 403 / 429", "收到这些状态码说明至少拿到了 HTTP 响应。401 常与身份验证有关，403 可能是访问规则、地区限制或安全挑战，429 常与限流有关。仅凭状态码无法确认具体原因或业务是否可用。"),
     ("超时、拒绝连接与 TLS", "超时可能发生在解析、连接、代理握手或服务器处理阶段；查看证据中的 curl 输出进一步区分。拒绝连接常表示端口未监听或主动拒绝。TLS 错误可能涉及证书、时间或中间网络设备；不要通过关闭证书校验来证明网络正常。"),
     ("权限不足、命令缺失或输出截断", "某些 macOS 日志需要额外权限，工具会记录读取失败。没有读到日志不能推断系统没有异常。超时与截断意味着证据不完整；本工具不会自动申请管理员权限。"),
-    ("如何搜索", "在证据页找到错误代码或关键词，组合‘macOS + 应用名 + 错误原文’搜索。求助时附上故障发生时间、当时做的操作、影响的应用，以及导出的报告。避免先据一个检查结果修改多项设置。"),
+    ("如何搜索", "先按 7，再按 S 复制短搜索词，粘贴到搜索引擎；结果太宽时添加故障应用名或错误代码。优先查看系统或软件官方说明，核对是否适用于自己的版本。搜索词用于找相似故障，不能确认根因。按 P 复制问题描述，再补充发生时间、实际操作和应用报错，发给愿意协助的人。"),
     ("数据与退出", "采集结果会保存在本机数据目录。无需 Agent 或互联网即可打开界面、查看已有记录并导出。Q 退出会结束本界面开启的观察；关闭前可先导出。界面切换不会停止正在进行的采集。"),
 ]
 
@@ -117,6 +149,7 @@ class TerminalUI:
         self.history_meta: dict[str, Any] = {}
         self.issue_index = 0
         self.help_query = ""
+        self.share_preview: dict[str, Any] = {}
 
     def put(self, y: int, x: int, text: Any, attr: int = 0):
         h, w = self.screen.getmaxyx()
@@ -157,18 +190,21 @@ class TerminalUI:
                 add("按 C 检查此刻的网络；按 M 连续观察十分钟。")
                 add("先按 4 填写出问题的网址；按 H 查看以前的记录。")
                 add("检查会访问所选站点，并在本机保存结果。")
+                add("可读取接口、路由、DNS、系统代理与 VPN 状态；未采集代理完整规则、实际节点和 App 内部请求。")
+                add("完成后按 7 复制搜索词和问题描述，或按 E 预览并导出求助包。")
             else:
                 summary = sample.get("summary") or {}
                 add(summary.get("title", "已完成采集"), summary.get("level", "unknown"), True)
                 add(summary.get("detail", ""))
                 add(f"最近检查 {clock(sample.get('timestamp'))} · 5 排查详情 · 2 配置与原始信息")
+                add("需要外部协助：7 搜索与求助 · E 预览导出")
                 add()
                 for probe in sample.get("probes", []):
                     try:
                         host = urlsplit(probe.get("target", "")).hostname or probe.get("target", "")
                     except ValueError:
                         host = probe.get("target", "")
-                    route = "本机代理" if probe.get("route") == "explicit_proxy" else "系统/VPN"
+                    route = "本机代理" if probe.get("route") == "explicit_proxy" else "未指定代理"
                     latency = probe.get("latency_ms")
                     timing = f" · {latency:.0f} ms" if isinstance(latency, (int, float)) else ""
                     code = f"HTTP {probe['http_code']}" if probe.get("http_code") else "无 HTTP 响应"
@@ -191,6 +227,7 @@ class TerminalUI:
                     short(f"{clock(event.get('timestamp'))} {event.get('title', '')} · {event.get('detail', '')}")
         elif self.page == 2:
             add("配置与原始信息", bold=True)
+            add("这里是本机原文，可能含域名、地址、设备标识和日志。请勿直接外发；按 7 或 E 使用安全分享内容。", "warn")
             add("这里保留完整设置、请求结果和命令输出；按 1 返回概览。")
             add("本地数据目录：" + str(state.get("data_dir", "未提供")))
             if assessment.get("scope"):
@@ -275,6 +312,22 @@ class TerminalUI:
                 add()
                 add(f"{event.get('timestamp', '')}  {event.get('title', '')}", bold=True)
                 add(event.get("detail", ""))
+        elif self.page == 7:
+            add("搜索与求助", bold=True)
+            add("S 复制搜索词 · P 复制问题描述 · A 复制 Agent 交接词 · E 预览导出")
+            if not self.share_preview:
+                add("请先按 C 完成一次检查，再按 7 生成求助内容。")
+            else:
+                add("显示打开此页时的安全快照；R 刷新。复制不会上传，E 会重新预览最新内容。")
+                for title, body in share_sections(self.share_preview):
+                    add()
+                    add(title, bold=True)
+                    add(body, raw=True)
+                add()
+                add("接下来怎么做", bold=True)
+                add("传统搜索：按 S 复制，粘贴到搜索引擎；加入故障 App 名或错误码缩小结果。")
+                add("向人提问：按 P 复制，补充 App、实际操作和报错；核对脱敏后的内容再发送。")
+                add("交给 Agent：按 E 审阅并保存 ZIP，解压后先读 report.html，确认可分享，再将 ZIP 和 A 复制的交接词交给对方。")
         return result
 
     def settings(self) -> list[tuple[str, str]]:
@@ -309,7 +362,7 @@ class TerminalUI:
         else:
             self.put(1, 2, activity + f" · 本次 {len(state.get('samples') or [])} 次记录", self.color("ok"))
             self.put(2, 2, "H 历史记录 · L 返回实时")
-        self.put(3, 2, "1概览 2原始 3帮助 4设置 5排查 6动态", curses.A_BOLD)
+        self.put(3, 2, "1概览 2原始 3帮助 4设置 5排查 6动态 7求助", curses.A_BOLD)
         self.put(4, 2, "─" * max(0, w - 5))
         rows = self.rows(state, max(1, w - 5))
         capacity = max(1, h - 9)
@@ -407,7 +460,7 @@ class TerminalUI:
         while True:
             self.screen.erase()
             h, w = self.screen.getmaxyx()
-            rows = wrap("导出成功\n\n" + str(path) + "\n\n文件已保存在本机。可用 Finder 前往此路径，再通过 AirDrop 或 U 盘转移。分享前请检查报告内容。", max(1, w - 4))
+            rows = wrap("求助包已保存到本机\n\n" + str(path) + "\n\n1. 在 Finder 找到此 ZIP 并解压，用浏览器打开 report.html，核对将要分享的内容。\n2. 确认后，用 AirDrop、U 盘或其他方式把 ZIP 转到有网的设备。\n3. 向人求助时附上问题描述；交给其他 Agent 时，请它先读「交给Agent.md」，再结合结构化数据排查。\n4. 只想自行搜索时，返回后按 7、S，复制短搜索词粘贴到搜索引擎。\n\n工具没有上传文件；尚未读取的代理规则、节点和 App 内部请求需要接手者按说明补查。", max(1, w - 4))
             capacity = max(1, h - 3)
             offset = min(max(0, offset), max(0, len(rows) - capacity))
             for y, row in enumerate(rows[offset:offset + capacity], 1):
@@ -426,6 +479,83 @@ class TerminalUI:
                 offset -= 1
             elif key == curses.KEY_DOWN:
                 offset += 1
+
+    def prepare_share(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        self.share_preview = {}
+        if not self.display_state(state).get("samples"):
+            self.notice = "没有完成的检查可分享，请先按 C 检查。"
+            return None
+        # Empty choices select the minimum-data profile. No raw/notes exception
+        # is exposed in this interface, and the manager freezes the snapshot.
+        self.share_preview = self.manager.prepare_share(
+            session_id=self.history_id or state.get("session_id"), options={})
+        return self.share_preview
+
+    def review_share(self, preview: dict[str, Any], content_key: str | None = None) -> bool:
+        offset = 0
+        operation = "复制问题描述" if content_key == "question_text" else "复制 Agent 交接词" if content_key else "保存 ZIP 求助包"
+        sections = share_sections(preview)
+        if content_key:
+            sections = [("本次将复制的全文", readable(preview.get(content_key)))] + sections[3:]
+        else:
+            # Put scope and privacy first so the confirmation screen explains
+            # the consequence before offering the full textual preview.
+            sections = sections[3:] + sections[:3]
+            if preview.get("preview_text"):
+                sections.append(("实际分享内容预览", readable(preview["preview_text"])))
+        while True:
+            self.screen.erase()
+            h, w = self.screen.getmaxyx()
+            lines = wrap("分享前核对 · " + operation + "\n以下是本次操作的内容与范围。Y 明确确认；Esc 取消。", max(1, w - 4))
+            for title, body in sections:
+                lines += [""] + wrap(title + "\n" + body, max(1, w - 4))
+            capacity = max(1, h - 3)
+            offset = min(max(0, offset), max(0, len(lines) - capacity))
+            for y, line in enumerate(lines[offset:offset + capacity], 1):
+                self.put(y, 1 if w > 2 else 0, line)
+            self.put(h - 1, 1 if w > 2 else 0, "Y 确认 · Esc 取消 · ↑↓/PgDn 滚动")
+            self.screen.refresh()
+            try:
+                key = self.screen.get_wch()
+            except curses.error:
+                continue
+            if key in ("y", "Y"):
+                return True
+            if key in ("\x1b", "q", "Q"):
+                return False
+            if key == "\x03":
+                raise KeyboardInterrupt
+            if key in (curses.KEY_DOWN, "j"):
+                offset += 1
+            elif key in (curses.KEY_UP, "k"):
+                offset -= 1
+            elif key == curses.KEY_NPAGE:
+                offset += capacity
+            elif key == curses.KEY_PPAGE:
+                offset -= capacity
+            elif key == curses.KEY_HOME:
+                offset = 0
+            elif key == curses.KEY_END:
+                offset = len(lines)
+
+    def copy_share(self, key: str, state: dict[str, Any]):
+        field = {"s": "search_text", "p": "question_text", "a": "agent_prompt"}[key]
+        preview = self.share_preview if key == "s" and self.share_preview else self.prepare_share(state)
+        if not preview:
+            return
+        if key != "s" and not self.review_share(preview, field):
+            self.notice = "已取消复制；剪贴板未改变。"
+            return
+        content = str(preview.get(field) or "").strip()
+        if not content:
+            raise ValueError("没有可复制的内容，请按 R 重新生成。")
+        try:
+            subprocess.run(["/usr/bin/pbcopy"], input=content, text=True, check=True, timeout=3)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("复制失败，可在第 7 页查看全文，或按 E 保存含文本的求助包。" + str(exc)) from exc
+        self.notice = {"s": "已复制短搜索词。请到有网设备的搜索引擎粘贴，必要时加入故障 App 名。",
+                       "p": "已复制问题描述。补充实际操作和 App 报错，核对后发送给协助排查的人。",
+                       "a": "已复制 Agent 交接词。将它与已核对的 ZIP 一起交给另一台设备上的 Agent。"}[key]
 
     def choose_history(self):
         sessions = self.manager.sessions()
@@ -466,6 +596,7 @@ class TerminalUI:
                 self.history_id, self.history_data = session_id, data
                 self.history_meta = sessions[selected]
                 self.issue_index = 0
+                self.share_preview = {}
                 self.page, self.offset = 1, 0
                 self.notice = "正在查看历史记录。E 导出此记录；L 返回实时。"
                 return
@@ -480,6 +611,7 @@ class TerminalUI:
         self.history_id, self.history_data = None, {}
         self.history_meta = {}
         self.issue_index = 0
+        self.share_preview = {}
         self.page, self.offset = 1, 0
 
     def action(self, key: Any, state: dict[str, Any]):
@@ -489,6 +621,11 @@ class TerminalUI:
             self.running = False
         elif key in ("1", "2", "3", "4", "5", "6"):
             self.page, self.offset = int(key), 0
+        elif key == "7" or (key == "r" and self.page == 7):
+            self.page, self.offset = 7, 0
+            self.prepare_share(state)
+        elif key in ("s", "p", "a") and self.page == 7:
+            self.copy_share(key, state)
         elif key in ("[", "]") and self.page == 5:
             self.issue_index = max(0, self.issue_index + (-1 if key == "[" else 1))
             self.offset = 0
@@ -524,7 +661,16 @@ class TerminalUI:
             if not viewed.get("samples"):
                 self.notice = "没有完成的检查可导出，请先按 C 检查。"
                 return
-            path = self.manager.export(session_id=self.history_id or state.get("session_id"), fmt="zip")
+            preview = self.prepare_share(state)
+            if not preview:
+                return
+            if not self.review_share(preview):
+                self.notice = "已取消导出，没有生成文件。"
+                return
+            if not preview.get("review_id"):
+                raise ValueError("未取得有效分享预览，请重新按 E。")
+            path = self.manager.export(session_id=self.history_id or state.get("session_id"), fmt="zip",
+                                       review_id=preview["review_id"], reviewed=True)
             self.notice = "已导出：" + str(path)
             self.exported(path)
         elif key == "n":

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from netlens.manager import Manager
 from netlens.report import Redactor, export_report
@@ -133,6 +134,35 @@ class ManagerTest(unittest.TestCase):
         text = describe_change('接口连接状态', {'en0': ['status: active']}, {'en0': ['status: inactive']})
         self.assertIn('接口未启用', text)
 
+    def test_reviewed_export_uses_the_preview_snapshot(self):
+        self.m.collect(); self.m.worker.join(2)
+        preview = self.m.prepare_share()
+        self.m.collect(); self.m.worker.join(2)
+        self.m.note('预览之后才写下的私人备注')
+        with self.assertRaisesRegex(ValueError, '核对'):
+            self.m.export(review_id=preview['review_id'])
+        path = self.m.export(review_id=preview['review_id'], reviewed=True)
+        with zipfile.ZipFile(path) as z:
+            evidence = json.loads(z.read('evidence.json'))
+            self.assertEqual(len(evidence['samples']), 1)
+            self.assertEqual(z.read('问题描述.txt').decode(), preview['question_text'])
+            self.assertEqual(z.read('搜索关键词.txt').decode(), preview['search_text'])
+            self.assertNotIn('私人备注', z.read('evidence.json').decode())
+        self.assertEqual(len(self.m.samples), 2)
+
+    def test_sharing_requires_samples_valid_choices_and_current_review(self):
+        with self.assertRaises(ValueError): self.m.prepare_share()
+        self.m.collect(); self.m.worker.join(2)
+        for options in ([], False, {'include_raw':'false'}, {'unknown':True}):
+            with self.assertRaises(ValueError): self.m.prepare_share(options=options)
+        with self.assertRaises(ValueError): self.m.export(options={'include_raw':True})
+        preview = self.m.prepare_share(options={'include_raw':True})
+        with self.assertRaises(ValueError):
+            self.m.export(session_id='20261116-010101-aaaaaaaa', review_id=preview['review_id'], reviewed=True)
+        self.m._share_reviews[preview['review_id']]['created'] -= 901
+        with self.assertRaisesRegex(ValueError, '过期'):
+            self.m.export(review_id=preview['review_id'], reviewed=True)
+
 
 class RedactionTest(unittest.TestCase):
     def test_credentials_and_identifiers(self):
@@ -149,7 +179,7 @@ class RedactionTest(unittest.TestCase):
     def test_html_escapes_untrusted_evidence(self):
         data={'samples':[sample()], 'events':[{'timestamp':'now','title':'<script>alert(1)</script>','detail':'hello'}]}
         with tempfile.TemporaryDirectory() as d:
-            p=export_report(data,d,'html')
+            p=export_report(data,d,'html', {'include_notes': True, 'include_raw': True})
             self.assertNotIn('<script>',p.read_text())
             self.assertIn('&lt;script&gt;',p.read_text())
 

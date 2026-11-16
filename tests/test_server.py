@@ -38,4 +38,18 @@ class ServerTest(unittest.TestCase):
         code,body=self.req('/api/export?format=zip')
         self.assertEqual(code,200); self.assertTrue(body.startswith(b'PK'))
 
+    def test_share_preview_and_confirmation_api(self):
+        from tests.test_manager import sample
+        self.assertEqual(self.req('/api/share-preview', data={})[0], 400)
+        self.manager.collector = sample
+        self.manager.collect(); self.manager.worker.join(2)
+        self.assertEqual(self.req('/api/share-preview', token=False, data={})[0], 401)
+        self.assertEqual(self.req('/api/share-preview', data={'options': {'include_raw': 'true'}})[0], 400)
+        code, body = self.req('/api/share-preview', data={'options': {'include_raw': True}})
+        self.assertEqual(code, 200)
+        preview = json.loads(body)
+        path = '/api/export?format=zip&review=' + preview['review_id']
+        self.assertEqual(self.req(path)[0], 400)
+        self.assertEqual(self.req(path+'&reviewed=1')[0], 200)
+
 if __name__=='__main__': unittest.main()

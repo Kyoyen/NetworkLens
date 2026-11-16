@@ -24,7 +24,25 @@ for(const target of ['', 'example.com','https://example.com/?token=abc','https:/
 assert.equal(valid('https://example.com/\nhttps://example.org/').targets.length,2);
 const e={label:'TLS 证书',command:['curl','https://example.com/'],status:'unknown',error:'curl: (60) certificate error'};
 assert(sandbox.evidenceMatches(e,'example.com',true));assert(sandbox.evidenceMatches(e,'certificate',true));assert(!sandbox.evidenceMatches({...e,status:'ok'},'',true));
+vm.runInContext(section('  function shareActionAllowed(', '  function shareSource()'),sandbox);
+for(const kind of ['search','question','agent','support'])assert.equal(sandbox.shareActionAllowed(null,true,kind),false);
+assert.equal(sandbox.shareActionAllowed({review_id:'r1'},false,'search'),true);
+for(const kind of ['question','agent','support']){
+ assert.equal(sandbox.shareActionAllowed({review_id:'r1'},false,kind),false);
+ assert.equal(sandbox.shareActionAllowed({review_id:'r1'},true,kind),true);
+}
+assert(sandbox.shareResponseCurrent(2,2,'session-a','session-a'));
+assert(!sandbox.shareResponseCurrent(1,2,'session-a','session-a'));
+assert(!sandbox.shareResponseCurrent(2,2,'session-a','session-b'));
+const elements=new Map();sandbox.$=id=>{if(!elements.has(id))elements.set(id,{value:'old private text',checked:true,classList:{add(){}}});return elements.get(id);};
+sandbox.sharePreview={review_id:'old'};sandbox.shareSession='old';sandbox.shareGeneration=1;sandbox.shareGenerating=true;
+vm.runInContext(section('  function invalidateShare(){','  function renderShareControls(){'),sandbox);sandbox.invalidateShare();
+assert.equal(sandbox.sharePreview,null);assert.equal(sandbox.shareSession,'');assert.equal(sandbox.shareGeneration,2);assert.equal(sandbox.$('share-reviewed').checked,false);
+for(const id of ['share-search-text','share-question-text','share-agent-text','share-preview-text'])assert.equal(sandbox.$(id).value,'');
+for(const query of ['隐私','订阅','交给Agent'])assert(sandbox.search(query).length>0,query);
+assert(!source.includes('/api/export?session='),'sharing must export reviewed snapshot, not live session');
+assert(!source.includes('issueSearchTerms'),'issue cards must not copy raw domains into searches');
 const html=fs.readFileSync(path.join(root,'netlens/web/index.html'),'utf8');
 const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);assert.equal(ids.length,new Set(ids).size);
 for(const m of source.matchAll(/\$\('([^']+)'\)/g))assert(ids.includes(m[1]),`missing DOM ID: ${m[1]}`);
-console.log(`Web checks passed: atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation, evidence filtering and DOM IDs.`);
+console.log(`Web checks passed: atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation, evidence filtering, sharing review gates, stale preview rejection and DOM IDs.`);

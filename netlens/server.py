@@ -79,7 +79,9 @@ def make_server(manager, port=0):
                     return self.send(200, manager.history(query.get('id',[None])[0]))
                 if url.path == '/api/export':
                     fmt = query.get('format',['zip'])[0]
-                    path = manager.export(query.get('session',[None])[0], fmt)
+                    path = manager.export(query.get('session',[None])[0], fmt,
+                                          review_id=query.get('review',[None])[0],
+                                          reviewed=query.get('reviewed',['0'])[0] == '1')
                     return self.send(200, path.read_bytes(), {'zip':'application/zip','md':'text/markdown; charset=utf-8','html':'text/html; charset=utf-8'}[fmt], path.name)
                 return self.send(404, {'error':'页面不存在'})
             except (ValueError, FileNotFoundError) as exc:
@@ -102,6 +104,8 @@ def make_server(manager, port=0):
                 if not isinstance(data, dict):
                     raise ValueError('无效参数')
                 route = urlsplit(self.path).path
+                if route == '/api/share-preview':
+                    return self.send(200, manager.prepare_share(data.get('session'), data.get('options')))
                 if route == '/api/collect':
                     manager.collect(data)
                 elif route == '/api/start':

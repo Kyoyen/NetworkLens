@@ -13,8 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var modal = false
     var downloadNames: [ObjectIdentifier: String] = [:]
     var selectedView = "overview"
-    let views = ["overview", "timeline", "history", "evidence", "guide"]
-    let titles = ["当前检查", "持续观察", "检查记录", "原始信息", "使用帮助"]
+    let views = ["overview", "timeline", "history", "evidence", "guide", "share"]
+    let titles = ["当前检查", "持续观察", "检查记录", "原始信息", "使用帮助", "搜索与求助"]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         viewMenu.addItem(.separator())
         for (title,cmd,key) in [("放大","zoomIn","+"),("缩小","zoomOut","-"),("实际大小","resetZoom","0")] { let item=viewMenu.addItem(withTitle:title,action:#selector(menuCommand(_:)),keyEquivalent:key);item.target=self;item.representedObject=cmd }
         let toolItem=NSMenuItem();toolItem.title="检查";menu.addItem(toolItem);let tools=NSMenu(title:"检查");toolItem.submenu=tools
-        for (title,cmd,key) in [("检查一次","collect","r"),("开始或停止观察","observe","m"),("检查设置…","settings",","),("导出记录…","export","e")] { let item=tools.addItem(withTitle:title,action:#selector(menuCommand(_:)),keyEquivalent:key);item.target=self;item.representedObject=cmd }
+        for (title,cmd,key) in [("检查一次","collect","r"),("开始或停止观察","observe","m"),("检查设置…","settings",","),("搜索与求助…","export","e")] { let item=tools.addItem(withTitle:title,action:#selector(menuCommand(_:)),keyEquivalent:key);item.target=self;item.representedObject=cmd }
         tools.addItem(.separator())
         let terminal = tools.addItem(withTitle:"打开终端版",action:#selector(openTerminal),keyEquivalent:"");terminal.target=self
     }
