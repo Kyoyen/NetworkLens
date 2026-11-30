@@ -111,18 +111,23 @@ const kpiSample={fingerprint:{
  '隧道接口':['utun2'],
 },proxy_runtime:{clients:[{app:'Clash',running:true,mode:'rule'},{app:'Stash',running:false,status:'not_running'}]}};
 const kpis=JSON.parse(JSON.stringify(sandbox.systemKpis(kpiSample,{})));
-assert.deepEqual(kpis,[
- ['默认网络接口','en0','网关 192.0.2.1'],
- ['DNS 服务器','192.0.2.53 · 2001:db8::53'],
- ['系统代理','HTTP 7890 · HTTPS 7890 · SOCKS 1080'],
- ['本机代理软件','Clash · 规则模式','','+1 未运行'],
- ['VPN / TUN','发现 1 个隧道接口','接口用途未确认'],
+assert.deepEqual(kpis.map(({label,value,note,tone})=>[label,value,note,tone]),[
+ ['默认接口','en0','网关 192.0.2.1','ok'],
+ ['DNS 服务器','192.0.2.53','2001:db8::53 等 2 项','ok'],
+ ['系统代理','已启用','HTTP / HTTPS / SOCKS :7890 :1080','ok'],
+ ['本机代理软件','Clash','规则模式','ok'],
+ ['VPN / TUN','1 个隧道接口','接口用途未确认','warn'],
 ]);
-assert.equal(sandbox.systemKpis({facts:[{id:'dns',value:'1.1.1.1、8.8.8.8、9.9.9.9'}]}, {software:'Stash',mode:'global'})[1][1],'1.1.1.1 · 8.8.8.8');
-assert.equal(sandbox.systemKpis({}, {software:'Stash',mode:'global'})[3][1],'手动补充 · Stash · 全局模式');
-assert.equal(sandbox.systemKpis({proxy_runtime:{clients:[{app:'Stash',running:false,status:'unknown'}]}})[3][1],'运行状态未确认');
-assert.equal(sandbox.systemKpis({fingerprint:{'IPv6 默认路由':{interface:'utun4'}}})[4][1],'utun4');
-assert.equal(sandbox.systemKpis({fingerprint:{'系统 VPN 服务':[{name:'Example VPN',status:'Connected'}]}})[4][2],'系统 VPN 已连接');
+assert.match(kpis[2].title,/HTTP 7890 · HTTPS 7890 · SOCKS 1080/);
+assert.equal(sandbox.systemKpis({facts:[{id:'dns',value:'1.1.1.1、8.8.8.8、9.9.9.9'}]})[1].title,'1.1.1.1 · 8.8.8.8 · 9.9.9.9');
+const manualKpi=sandbox.systemKpis({}, {software:'Stash',mode:'global'})[3];
+assert.equal(manualKpi.value,'Stash');
+assert.equal(manualKpi.note,'手动补充 · 全局模式');
+assert.equal(sandbox.systemKpis({proxy_runtime:{clients:[{app:'Stash',running:false,status:'unknown'}]}})[3].note,'运行状态未确认');
+assert.equal(sandbox.systemKpis({fingerprint:{'IPv6 默认路由':{interface:'utun4'}}})[4].value,'utun4');
+assert.equal(sandbox.systemKpis({fingerprint:{'系统 VPN 服务':[{name:'Example VPN',status:'Connected'}]}})[4].note,'系统 VPN 已连接');
+assert.equal(sandbox.systemKpis({facts:[{id:'system_proxy',value:'未启用 HTTP / HTTPS / SOCKS'}]})[2].value,'未启用');
+assert.equal(sandbox.systemKpis({facts:[{id:'system_proxy',value:'未能读取'}]})[2].value,'未取得');
 for(const status of ['ok','warn','error','unknown']){
  assert(sandbox.probeMatches(status,'all'));
  assert.equal(sandbox.probeMatches(status,'ok'),status==='ok');
@@ -131,7 +136,9 @@ for(const status of ['ok','warn','error','unknown']){
 assert.deepEqual(JSON.parse(JSON.stringify(sandbox.probeTimings({dns_ms:0,connect_ms:10.8,tls_ms:null,ttfb_ms:57}))),[
  ['DNS',0],['TCP',11],['TLS',null],['首字节',57],
 ]);
-const probeRows=['ok','error'].map(status=>({dataset:{probeStatus:status},nextElementSibling:{hidden:false,open:true}}));
+const probeRows=['ok','error'].map((status,index)=>({
+ dataset:{probeStatus:status},nextElementSibling:{},querySelector:()=>({getAttribute:()=>String(index===0)}),
+}));
 const emptyProbeRow={firstElementChild:{}},probeCount={};
 const filterButtons=['all','ok','attention'].map(probeFilter=>({dataset:{probeFilter},setAttribute(key,value){this[key]=value;}}));
 const filterSandbox={probeFilter:'attention',document:{querySelectorAll:()=>filterButtons},$:id=>id==='probes'?{
@@ -148,7 +155,7 @@ assert.equal(filterButtons[2]['aria-pressed'],'true');
 filterSandbox.probeFilter='all';
 filterSandbox.applyProbeFilter();
 assert.equal(probeRows[0].nextElementSibling.hidden,false);
-assert.equal(probeRows[0].nextElementSibling.open,true);
+assert.equal(probeRows[1].nextElementSibling.hidden,true);
 probeRows.splice(1,1);
 filterSandbox.probeFilter='attention';
 filterSandbox.applyProbeFilter();

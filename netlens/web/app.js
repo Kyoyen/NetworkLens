@@ -27,6 +27,9 @@
     stop:'<rect x="5" y="5" width="14" height="14" rx="2"/>',
     settings:'<path d="M4 6h16M4 12h16M4 18h16"/><rect x="7" y="3.5" width="3" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="9.5" width="3" height="5" rx="1" fill="currentColor" stroke="none"/><rect x="8" y="15.5" width="3" height="5" rx="1" fill="currentColor" stroke="none"/>',
     export:'<path d="M12 15V3m-4 4 4-4 4 4M7 10H4v11h16V10h-3"/>',
+    check:'<path d="m5 12 4 4L19 6"/>',
+    warning:'<path d="M10.2 4.8 3.5 17a2 2 0 0 0 1.8 3h13.4a2 2 0 0 0 1.8-3L13.8 4.8a2 2 0 0 0-3.6 0ZM12 9v4m0 3.5h.01"/>',
+    failure:'<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5m0 3.5h.01"/>',
     chevron:'<path d="m9 5 7 7-7 7"/>'
   };
   function icon(name){const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('class','icon');svg.setAttribute('aria-hidden','true');svg.innerHTML=iconPaths[name]||iconPaths.chevron;return svg;}
@@ -141,7 +144,7 @@
   function setBulkEditor(open){
     $('target-bulk').hidden=!open;
     $('target-bulk-toggle').setAttribute('aria-expanded',String(open));
-    $('target-bulk-toggle').textContent=open?'收起批量编辑':'展开批量编辑';
+    $('target-bulk-toggle').textContent=open?'收起编辑':'批量编辑';
   }
   function clearQuickError(){
     for(const id of ['targets','target-add-input','extra-proxy'])$(id).removeAttribute('aria-invalid');
@@ -208,7 +211,7 @@
     renderTargetControls();
     const suggested=systemProxySuggestion(list(state.samples).slice(-1)[0]),fill=$('fill-system-proxy');
     fill.dataset.address=suggested;fill.classList.toggle('hidden',!suggested);fill.disabled=busy||!!state.monitoring;
-    fill.textContent='填入系统代理';fill.title=suggested;
+    fill.textContent='填入';fill.title=suggested?`填入系统代理 ${suggested}`:'';fill.setAttribute('aria-label','填入系统代理');
     $('collect-label').textContent=busy&&live?'正在检查…':selectedSession?'检查现在':hasSamples?'再次检查':'开始检查';
     $('collect').classList.add('primary');$('collect').classList.toggle('is-busy',!!(busy&&live));
     $('next-action').classList.toggle('hidden',!!selectedSession&&assessment?.next_action!=='observe');
@@ -225,7 +228,9 @@
     ['interval','duration','timeline-interval','timeline-duration'].forEach(id=>$(id).disabled=busy||!!state.monitoring||!!selectedSession);
     $('observation-setup').classList.toggle('hidden',!!selectedSession);
     $('observe-progress').classList.toggle('hidden',!running&&!settling);
-    $('observation-progress').value=running?Math.min(100,Math.max(0,100*(1-Number(state.remaining||0)/Number(state.duration||600)))):100;
+    const progress=$('observation-progress');
+    progress.value=running?Math.min(100,Math.max(0,100*(1-Number(state.remaining||0)/Number(state.duration||600)))):100;
+    progress.parentElement.style.setProperty('--completion',String(progress.value/100));
     $('observation-status').textContent=running?`还剩 ${Math.floor(Number(state.remaining||0)/60)} 分 ${Number(state.remaining||0)%60} 秒 · ${state.busy?'正在检查':'等待下一次检查'}`:'正在完成最后一次检查，结果随后保存。';
     $('observe-title').textContent=selectedSession?'这段时间的检查结果':running?'正在记录网络变化':settling?'正在完成最后一次检查':finished?'这段观察已经完成':'定时检查网络，记录连接变化';
     $('observe-guidance').textContent=selectedSession?'查看当时的网站连接结果、网络设置变化和故障备注。':running?'继续使用出现问题的 App。遇到断连、卡顿或恢复时，在下方保存备注，注明 App 名称和具体操作。':settling?'已停止后续检查。最后一轮完成后，记录会自动保存。':finished?'点击“查看最近一次结果”阅读排查步骤；下方按时间列出了网络设置变化和故障备注。':'按设定间隔自动检查相同网址。使用出现问题的 App，在断连、卡顿或恢复时保存一条备注。';
@@ -234,14 +239,17 @@
     $('observation-results').classList.toggle('hidden',!hasSamples&&!list(data()?.events).length);
     ['export-toggle','workspace-export','result-share'].forEach(id=>$(id).disabled=!hasSamples);$('result-share').classList.toggle('hidden',!hasSamples);
     $('workspace-export').classList.toggle('hidden',!hasSamples||['share','overview'].includes(currentView));$('monitor-dot').classList.toggle('hidden',!state.monitoring);
-    $('progress-track').classList.toggle('hidden',!state.busy);
+    $('progress-track').classList.toggle('hidden',!busy);
     const runDescription=running?`持续观察中，每 ${state.interval||30} 秒检查一次。`:busy&&live?'正在读取 Mac 网络设置并访问所填网址，通常约 20 秒完成。':'';
     if($('run-description').textContent!==runDescription)$('run-description').textContent=runDescription;
     $('history-banner').classList.toggle('hidden',!selectedSession||currentView==='history'||currentView==='guide');
     $('history-context').textContent=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录。';$('return-live').textContent=state.monitoring?'查看实时观察':'回到实时检查';$('background-observation').classList.toggle('hidden',!state.monitoring||currentView==='timeline'&&live);$('background-observation-text').textContent=`后台正在观察，每 ${state.interval||30} 秒检查一次。`;const samples=list(data()?.samples),older=selectedSample>=0&&selectedSample<samples.length-1;$('sample-context').classList.toggle('hidden',!older);$('sample-position').textContent=older?`正在查看第 ${selectedSample+1} / ${samples.length} 次结果`:'';$('observation-summary').textContent=`共完成 ${samples.length} 次检查，其中 ${samples.filter(s=>['warn','error'].includes(s.assessment?.level||s.summary?.level)).length} 次需查看。`;
     $('overview-nav-label').textContent='当前检查';
     $('overview-results').classList.toggle('hidden',!hasSamples);$('check-scope').classList.toggle('hidden',hasSamples);
-    $('result-hero').className=`result-summary ${hasSamples?'has-result '+statusLevel(assessment?.level||current?.summary?.level):'welcome'}`;
+    const resultLevel=statusLevel(assessment?.level||current?.summary?.level),checking=!!(busy&&live);
+    $('result-hero').className=`result-summary ${hasSamples?'has-result '+resultLevel:'welcome'}${checking?' checking':''}`;
+    const symbol=$('status-symbol'),symbolName=checking?'collect':({ok:'check',warn:'warning',error:'failure'}[resultLevel]||'overview');
+    if(symbol.dataset.icon!==symbolName){symbol.dataset.icon=symbolName;symbol.replaceChildren(icon(symbolName));}
     const title=assessment?.title||current?.summary?.title||(busy&&live?'正在检查这台电脑':selectedSession?'这段记录没有完成的检查':'检查这台 Mac 的网络连接');
     if($('overview-title').textContent!==title)$('overview-title').textContent=title;
     $('overview-detail').classList.toggle('hidden',hasSamples||!!(busy&&live)||running);
@@ -276,6 +284,7 @@
       button.setAttribute('aria-label',`${when}，${kind}，${s.count||0} 次检查，${s.headline||s.summary?.title||'查看记录'}`);
       button.addEventListener('click',async()=>{if(!pending&&await loadSession(s.id===state.session_id?'':s.id)){view(s.kind==='observation'?'timeline':'overview');renderControls();}});
       const actions=el('div','record-actions'),blocked=recordDeletionBlocked(s,state),confirming=!blocked&&deleteCandidate===s.id;
+      entry.classList.toggle('confirming',confirming);
       const remove=el('button','record-delete',confirming?'确认删除':'删除');
       remove.disabled=!!pending||blocked;
       remove.setAttribute('aria-label',`${remove.textContent} ${when} 的${kind}记录`);
@@ -327,7 +336,49 @@
     const assessment=current?.assessment,root=$('assessment-issues'),checks=$('assessment-checks');root.replaceChildren();checks.replaceChildren();
     const fallback=list(current?.findings).filter(f=>f.level!=='info').map((f,i)=>({id:`legacy-${i}`,title:f.title,level:f.level,observed:f.evidence,meaning:f.explanation,steps:[{action:f.next_step,expected:'按说明复查后，点击「再次检查」对照结果。'}],help_query:f.search}));
     const issues=list(assessment?.issues).length?assessment.issues:fallback.length?fallback:[{id:'app_check',title:'回到发生问题的 App，重试原来的操作',level:'info',observed:'本轮检查由 curl 访问所填网址，没有使用 App 的登录账号。',meaning:'浏览器与 App 可能使用不同的代理设置和服务地址。请按实际功能继续验证。',steps:[{action:'在浏览器打开同一网址，再回到原来的 App 重试发生故障的操作。',expected:'如果网页可用而 App 失败，优先查看 App 的代理设置、登录状态和具体错误。'},{action:'如果问题偶尔出现，打开“持续观察”并开始；故障发生时，填写 App 名称、操作和报错，再点击“保存备注”。',expected:'查看故障前后的检查时间点，确认哪些网站同时连接失败。'}],help_query:'App'}];
-    issues.forEach((issue,index)=>{const card=el('details',`action-card ${statusLevel(issue.level)}`);if(index===0)card.open=true;const sum=el('summary'),number=el('span','action-number',String(index+1).padStart(2,'0')),heading=el('div');heading.append(el('h3','',issue.title||'继续排查'),el('p','',stringify(issue.observed||'')));sum.append(number,heading,icon('chevron'));const body=el('div','action-body');if(issue.meaning)body.append(el('p','meaning',issue.meaning));const steps=el('ol','action-steps');list(issue.steps).forEach((step,stepIndex)=>{const li=el('li');li.append(el('strong','',step.action||''));if(stepIndex===0){const links=issueTargetLinks(issue,current);if(links)li.append(links);}if(step.expected)li.append(el('p','',step.expected));steps.append(li);});body.append(steps);const controls=el('div','issue-actions');if(index===0&&list(current?.probes).length&&list(current.probes).every(p=>!p.http_code)){const exportButton=el('button','secondary-button','导出资料给其他设备');exportButton.addEventListener('click',()=>showDialog('export-dialog'));controls.append(exportButton);}if(index===0){const observe=el('button','secondary-button','持续观察');observe.addEventListener('click',()=>view('timeline'));controls.append(observe);}if(issue.help_query){const help=el('button','text-button','查看相关帮助');help.addEventListener('click',()=>openHelp(issue.help_query));controls.append(help);}const raw=el('button','text-button','定位原始信息');raw.addEventListener('click',()=>openEvidence(issue.id==='dns'?'dns':list(issue.targets)[0]||(/代理/.test(issue.title||'')?'proxy':'curl')));controls.append(raw);body.append(controls);const search=el('div','issue-search'),prepare=el('button','text-button','复制技术搜索词');const issueTargets=list(issue.targets),related=list(current?.probes).filter(p=>!issueTargets.length||issueTargets.includes(p.target));const keywords=[...new Set(related.map(p=>safeProbeText(p)))].join('\n')||'macOS 网络连接 DNS 系统代理 VPN 排查';prepare.addEventListener('click',()=>copyToolText(keywords,'已复制技术搜索词，不含网址、IP 或手写内容。'));search.append(el('code','',keywords),prepare);body.append(search);card.append(sum,body);root.append(card);});
+    issues.forEach((issue,index)=>{
+      const card=el('details',`action-card ${statusLevel(issue.level)}`);
+      card.open=index===0;
+      const summary=el('summary');
+      summary.append(el('span','action-number',String(index+1)),el('h3','',issue.title||'继续排查'),icon('chevron'));
+      const body=el('div','action-body');
+      if(issue.observed){
+        const observed=el('div','issue-observed');
+        observed.append(el('h4','','现象'),el('p','',stringify(issue.observed)));
+        body.append(observed);
+      }
+      if(issue.meaning)body.append(el('h4','','可能含义'),el('p','meaning',stringify(issue.meaning)));
+      const steps=el('ol','action-steps');
+      list(issue.steps).forEach((step,stepIndex)=>{
+        const item=el('li');
+        item.append(el('strong','',step.action||''));
+        if(stepIndex===0){
+          const links=issueTargetLinks(issue,current);
+          if(links)item.append(links);
+        }
+        if(step.expected)item.append(el('p','',step.expected));
+        steps.append(item);
+      });
+      if(steps.childElementCount)body.append(el('h4','','操作步骤'),steps);
+
+      const controls=el('div','issue-actions');
+      const addAction=(label,handler,style='text-button')=>{
+        const button=el('button',style,label);
+        button.addEventListener('click',handler);
+        controls.append(button);
+      };
+      const probes=list(current?.probes),targets=list(issue.targets);
+      const related=probes.filter(p=>!targets.length||targets.includes(p.target));
+      const keywords=[...new Set(related.map(safeProbeText))].join('\n')||'macOS 网络连接 DNS 系统代理 VPN 排查';
+      addAction('复制技术搜索词',()=>copyToolText(keywords,'已复制技术搜索词，不含网址、IP 或手写内容。'),'secondary-button');
+      if(index===0&&probes.length&&probes.every(p=>!p.http_code))addAction('导出资料给其他设备',()=>showDialog('export-dialog'),'secondary-button');
+      if(index===0)addAction('持续观察',()=>view('timeline'));
+      if(issue.help_query)addAction('查看相关帮助',()=>openHelp(issue.help_query));
+      addAction('定位原始信息',()=>openEvidence(issue.id==='dns'?'dns':targets[0]||(/代理/.test(issue.title||'')?'proxy':'curl')));
+      body.append(controls);
+      card.append(summary,body);
+      root.append(card);
+    });
     const checkItems=list(assessment?.checks);checkItems.forEach(c=>{const item=el('div',`check-item ${statusLevel(c.status)}`),header=el('div');header.append(el('span','check-dot'),el('strong','',c.label||c.id),el('span','check-status',c.status_text||levelText[c.status]||'未确认'));item.append(header,el('p','',c.detail||levelText[c.status]||'未确认'));checks.append(item);});$('assessment-checks').parentElement.classList.toggle('hidden',!checkItems.length);
     $('assessment-scope').textContent='已检查的项目';$('scope-detail').textContent=assessment?.scope||'读取 Mac 网络设置，使用 curl 下载所填网址的内容。curl 没有使用你的浏览器登录状态。未指定代理的请求仍可能经过系统 VPN；App 内的登录、通话和上传需要另外验证。';
   }
@@ -337,33 +388,53 @@
     const fingerprint=current.fingerprint||{},facts=list(current.facts);
     const fact=id=>facts.find(item=>item.id===id)?.value;
     const route4=fingerprint['IPv4 默认路由']||{},route6=fingerprint['IPv6 默认路由']||{};
-    const route=route4.interface?route4:route6.interface?route6:{};
+    const route=route4.interface?route4:route6;
     const dns=list(fingerprint['DNS 解析器']);
-    const dnsDisplay=(dns.length?dns:String(fact('dns')||'').split('、')).slice(0,2).join(' · ');
+    const servers=(dns.length?dns:String(fact('dns')||'').split('、')).filter(Boolean);
+    const firstServer=servers[0];
+    const hasDns=!!firstServer&&!/^未/.test(firstServer);
     const proxy=fingerprint['系统代理']||{};
-    const proxies=['HTTP','HTTPS','SOCKS'].filter(name=>String(proxy[name+'Enable'])==='1')
-      .map(name=>[name,proxy[name+'Port']].filter(Boolean).join(' '));
-    if(['ProxyAutoConfigEnable','ProxyAutoDiscoveryEnable'].some(key=>String(proxy[key])==='1'))proxies.push('自动代理 PAC');
+    const protocols=['HTTP','HTTPS','SOCKS'].filter(name=>String(proxy[name+'Enable'])==='1');
+    const pac=['ProxyAutoConfigEnable','ProxyAutoDiscoveryEnable'].some(key=>String(proxy[key])==='1');
+    const proxyFact=String(fact('system_proxy')||'');
+    const proxyEnabled=protocols.length>0||pac||/^(HTTP|HTTPS|SOCKS|自动代理)/.test(proxyFact);
+    const proxyOff=/^未启用/.test(proxyFact);
+    const proxyTypes=[...protocols,...(pac?['PAC']:[])].join(' / ');
+    const proxyDetails=protocols.map(name=>[name,proxy[name+'Port']].filter(Boolean).join(' '));
+
     const clients=proxyClientGroups(list(current.proxy_runtime?.clients));
     const running=clients.active.filter(c=>c.running===true||(c.running!==false&&(['ok','partial'].includes(c.status)||c.mode)));
-    const names=running.map(c=>[c.app,c.mode?runtimeMode(c.mode).split(' · ')[0]:'模式未取得'].filter(Boolean).join(' · '));
-    const manualInfo=[manual?.software,manual?.mode&&({pac:'自动代理',unknown:'模式未知'}[manual.mode]||runtimeMode(manual.mode).split(' · ')[0])].filter(Boolean).join(' · ');
-    const manualNote=manual&&['software','mode','node','rule'].some(key=>manual[key])?['手动补充',manualInfo].filter(Boolean).join(' · '):'';
+    const client=running[0];
+    const legacyApp=String(fact('proxy_apps')||'');
+    const hasLegacyApp=!!legacyApp&&!/^未/.test(legacyApp);
+    const manualMode=manual?.mode&&({pac:'自动代理',unknown:'模式未知'}[manual.mode]||runtimeMode(manual.mode).split(' · ')[0]);
+    const hasManual=['software','mode','node','rule'].some(key=>manual?.[key]);
+    const app=client?.app||(hasManual?(manual?.software||'手动补充'):(hasLegacyApp?legacyApp.split('、')[0]:''));
+    let appNote='运行状态未确认';
+    if(client)appNote=client.mode?runtimeMode(client.mode).split(' · ')[0]:'已运行 · 模式未取得';
+    else if(hasManual)appNote=[manual?.software?'手动补充':'',manualMode,hasLegacyApp?`检测到 ${legacyApp.split('、')[0]}`:''].filter(Boolean).join(' · ')||'手动补充';
+    else if(hasLegacyApp)appNote='检测到进程';
+    else if(!clients.active.length&&clients.inactive.length)appNote=`${clients.inactive.length} 个软件未运行`;
+
     const services=list(fingerprint['系统 VPN 服务']);
     const connected=services.filter(s=>s.status==='Connected').map(s=>s.name).filter(Boolean);
     const tunnelRoute=[route4.interface,route6.interface].find(name=>/^(utun|tun|tap)\d+$/.test(name||''));
     const tunnels=list(fingerprint['隧道接口']);
-    let vpn=fact('vpn_services')||fact('tunnel')||'未取得',vpnNote='';
-    if(connected.length){vpn=connected.join(' · ');vpnNote='系统 VPN 已连接';}
-    else if(services.length&&services.every(s=>s.status==='Disconnected'))vpn='系统 VPN 未连接';
-    if(tunnelRoute){vpnNote=connected.length?`默认路由经 ${tunnelRoute}`:'默认路由经过此隧道';if(!connected.length)vpn=tunnelRoute;}
-    else if(tunnels.length){vpnNote='接口用途未确认';if(!connected.length)vpn=`发现 ${tunnels.length} 个隧道接口`;}
+    const vpnFact=fact('vpn_services')||fact('tunnel');
+    const vpnOff=services.length>0&&services.every(s=>s.status==='Disconnected');
+    const vpn=connected[0]||tunnelRoute||(tunnels.length?`${tunnels.length} 个隧道接口`:vpnOff?'VPN 未连接':vpnFact||'未取得');
+    const vpnNote=tunnelRoute?`默认路由 · ${tunnelRoute}`:connected.length?'系统 VPN 已连接':tunnels.length?'接口用途未确认':'系统 VPN 与隧道';
+    const legacyRoute=String(fact('default_route')||'');
+    const iface=route.interface||(!/^未/.test(legacyRoute)?legacyRoute:'');
+    const ports=[...new Set(protocols.map(name=>proxy[name+'Port']).filter(Boolean))];
+    const proxyNote=proxyEnabled?([proxyTypes,ports.length===1?`:${ports[0]}`:ports.length>1?ports.map(p=>`:${p}`).join(' '):''].filter(Boolean).join(' ')||proxyFact):(proxyOff?'HTTP / HTTPS / SOCKS':'系统代理配置');
+    const dnsNote=servers.length>1?(servers.length===2?`备用 ${servers[1]}`:`${servers[1]} 等 ${servers.length-1} 项`):'系统 DNS 配置';
     return [
-      ['默认网络接口',route.interface||fact('default_route')||'未取得',route.gateway?`网关 ${route.gateway}`:''],
-      ['DNS 服务器',dnsDisplay||'未取得'],
-      ['系统代理',proxies.join(' · ')||fact('system_proxy')||'未取得'],
-      ['本机代理软件',names.join('、')||manualNote||fact('proxy_apps')||'运行状态未确认',names.length?manualNote:'',clients.inactive.length?`+${clients.inactive.length} 未运行`:''],
-      ['VPN / TUN',vpn,vpnNote],
+      {label:'默认接口',value:iface||'未取得',note:route.gateway?`网关 ${route.gateway}`:'默认网络路由',tone:iface?'ok':'unknown',mono:true},
+      {label:'DNS 服务器',value:hasDns?firstServer:'未取得',note:dnsNote,title:hasDns?servers.join(' · '):'',tone:hasDns?'ok':'unknown',mono:hasDns},
+      {label:'系统代理',value:proxyEnabled?'已启用':proxyOff?'未启用':'未取得',note:proxyNote,title:[...proxyDetails,...(pac?['PAC']:[])].join(' · ')||proxyFact,tone:proxyEnabled?(pac?'warn':'ok'):'unknown'},
+      {label:'本机代理软件',value:app||(client?'已运行':hasManual?'手动补充':!clients.active.length&&clients.inactive.length?'未运行':'未确认'),note:running.length>1?`${appNote} · +${running.length-1}`:appNote,title:running.map(c=>[c.app,runtimeMode(c.mode)].filter(Boolean).join(' · ')).join(' / ')||app,tone:client?'ok':hasManual||hasLegacyApp?'warn':'unknown'},
+      {label:'VPN / TUN',value:vpn,note:vpnNote,title:connected.join(' · '),tone:connected.length||tunnelRoute?'ok':tunnels.length?'warn':'unknown'},
     ];
   }
   let lastKpiKey='';
@@ -371,11 +442,12 @@
     const cards=current?systemKpis(current,manual):[],key=JSON.stringify(cards);
     if(key===lastKpiKey)return;
     lastKpiKey=key;
-    $('system-kpi-ribbon').replaceChildren(...cards.map(([label,value,note,badge])=>{
-      const card=el('div','system-kpi'),title=el('dt','',label),content=el('dd','',value);
-      if(badge)title.append(el('span','kpi-badge',badge));
-      card.append(title,content);
-      if(note)content.append(el('small','',note));
+    $('system-kpi-ribbon').replaceChildren(...cards.map(({label,value,note,title,tone,mono},index)=>{
+      const card=el('div',`system-kpi ${tone}`),content=el('dd');
+      card.style.setProperty('--entry-delay',`${index*38}ms`);
+      card.title=[title||value,note].filter(Boolean).join(' · ');
+      content.append(el('strong',mono?'mono':'',value),el('small','',note));
+      card.append(el('dt','',label),content);
       return card;
     }));
   }
@@ -390,7 +462,9 @@
     let shown=0;
     for(const row of rows){
       const visible=probeMatches(row.dataset.probeStatus,probeFilter);
-      row.hidden=row.nextElementSibling.hidden=!visible;
+      row.hidden=!visible;
+      const details=row.querySelector('[aria-controls]');
+      row.nextElementSibling.hidden=!visible||details.getAttribute('aria-expanded')!=='true';
       if(visible)shown++;
     }
     document.querySelectorAll('[data-probe-filter]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.probeFilter===probeFilter)));
@@ -400,37 +474,111 @@
     emptyRow.firstElementChild.textContent=rows.length?'没有符合当前筛选的结果。':'尚无测试结果';
   }
   function renderProbes(items){
-    const probes=list(items),hasComparisons=new Set(probes.map(p=>p.route)).size>1,root=$('probes');root.replaceChildren();
+    const probes=list(items),current=sample(),root=$('probes');
+    const longest=Math.max(1,...probes.map(p=>Number.isFinite(p.latency_ms)?p.latency_ms:0));
+    root.replaceChildren();
     probes.forEach((p,i)=>{
-      const row=el('tr',`probe-main-row ${i%2===1?'alternate':''}`),result=el('td');
-      const source=list(sample()?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`);
-      result.append(el('span',`result-text ${statusLevel(p.status)}`,probeOutcome(p,sample())));
+      const source=list(current?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`);
+      const code=p.returncode??source?.returncode;
+      const failed=p.status==='error'||p.status==='timeout'||code===28;
+      const tone=failed?'error':statusLevel(p.status);
+      const row=el('tr',`probe-main-row ${tone}`);
+      row.style.setProperty('--entry-delay',`${Math.min(i,8)*42}ms`);
       row.dataset.probeStatus=p.status||'unknown';
-      const summary=el('div','probe-summary'),code=p.returncode??source?.returncode;
-      if(Number.isFinite(p.latency_ms))summary.append(el('span','',`总耗时 ${Math.round(p.latency_ms)} ms`));
-      if(p.remote_ip){
-        summary.append(el('span','',`对端 ${p.remote_ip}`));
-        if(isFakeIP(p.remote_ip))summary.append(el('span','metric-badge fake-ip','Fake-IP'));
-      }
-      if(Number.isInteger(code)&&code>0)summary.append(el('span','',`curl ${code}`));
-      if(summary.childElementCount)result.append(summary);
-      const timings=probeTimings(p),inline=el('div','probe-timings');
-      inline.setAttribute('aria-label','curl 累计时点（毫秒）');
-      timings.forEach(([label,value])=>inline.append(el('span','',`${label} ${value??'—'}`)));
-      result.append(inline);
-      let host=p.target;try{host=new URL(p.target).host;}catch(_){}
-      const target=el('td','target');target.title=p.target||'';let targetLink=null;try{const address=new URL(p.target);if(['http:','https:'].includes(address.protocol)&&!address.username&&!address.password){targetLink=el('a','target-link',host);targetLink.href=address.href;targetLink.target='_blank';targetLink.rel='noopener noreferrer';targetLink.title=`在浏览器打开 ${host}`;targetLink.setAttribute('aria-label',`在浏览器打开 ${host}`);}}catch(_){}target.append(targetLink||document.createTextNode(host));
+
+      const host=targetHosts([p.target])[0],target=el('td','target');
+      const link=websiteLink(p.target,host,'target-link');
+      if(link)link.setAttribute('aria-label',`在浏览器打开 ${host}`);
+      target.title=p.target||'';
+      target.append(link||el('span','target-name',host||'未记录'));
       const noExplicitProxy=p.route==='no_explicit_proxy'||/未指定|无应用层代理/.test(p.label||'');
-      const routeLabel=noExplicitProxy?'未指定代理':p.proxy_source==='system'?'本机代理 · 来自系统设置':p.proxy_source==='manual'?'本机代理 · 手动填写':'指定本机代理';if(hasComparisons||!noExplicitProxy)target.append(el('span','route-label',routeLabel));
-      const detailsCell=el('td','probe-tools'),button=el('button','probe-tool probe-chevron');button.append(document.createTextNode('详情'),icon('chevron'));button.setAttribute('aria-label',`展开 ${host} 的测试详情`);button.title='查看测试详情';button.setAttribute('aria-expanded','false');button.setAttribute('aria-controls',`probe-detail-${i}`);const tools=el('div','probe-tool-grid');tools.append(button);const retry=el('button','probe-tool','复查'),copy=el('button','probe-tool','复制错误'),raw=el('button','probe-tool','原始输出');retry.dataset.recheck='1';retry.disabled=!!(state.busy||state.monitoring||pending);retry.addEventListener('click',()=>recheckTarget(p.target));copy.addEventListener('click',()=>copyToolText(safeProbeText({...p,returncode:p.returncode??source?.returncode}),'已复制技术结果与错误码，不含网址、IP 或原始日志。'));raw.addEventListener('click',()=>openEvidence(`probe_${p.route}_${p.target}`));tools.append(retry,copy,raw);detailsCell.append(tools);
-      row.append(target,result,detailsCell);
-      const detailRow=el('tr','probe-detail-row hidden');detailRow.id=`probe-detail-${i}`;const detail=el('td');detail.colSpan=3;
-      const routeDetail=noExplicitProxy?'连接方式：未给 curl 指定 HTTP 或 SOCKS 代理。系统 VPN／TUN 仍可能转发这次请求。':`连接方式：${routeLabel}${p.proxy_address?` · ${p.proxy_address}`:''}。`;
-      const stages=el('div','probe-stages');timings.forEach(([label,value])=>stages.append(el('span','metric-badge',`${label} ${value===null?'未取得':value+' ms'}`)));detail.append(stages,el('p','field-help','以上为 curl 从请求开始起算的累计时点，不能相加；0 ms 可能表示此步骤未执行。'),el('p','field-help',`本次连接对端 IP：${p.remote_ip||'未取得'}${isFakeIP(p.remote_ip)?' · 基准测试保留网段，常用于 Fake-IP':''}。显式代理请求的对端可能是本机代理。`));detail.append(el('pre','',`检查网址：${p.target||'—'}\n${routeDetail}\n${p.detail||'该请求没有记录其他说明。'}${source?.error?`\n原始错误：${source.error}`:''}`));detailRow.append(detail);
-      button.addEventListener('click',()=>{const open=detailRow.classList.toggle('hidden')===false;button.setAttribute('aria-expanded',String(open));button.title=open?'收起测试详情':'查看测试详情';button.setAttribute('aria-label',`${open?'收起':'展开'} ${host} 的测试详情`);});root.append(row,detailRow);
+      const routeLabel=noExplicitProxy?'未指定代理':p.proxy_source==='system'?'系统代理对照':p.proxy_source==='manual'?'手动代理对照':'指定本机代理';
+      target.append(el('span','route-label',routeLabel));
+
+      const result=el('td','probe-result'),outcome=probeOutcome(p,current);
+      const status=el('span',`result-text ${tone}`);
+      const http=outcome.match(/^HTTP \d+(?= · )/)?.[0];
+      if(http){
+        const tail=outcome.slice(http.length);
+        const label=code===28&&!/超时/.test(tail)?`${tail}（下载超时）`:tail;
+        status.append(el('span','mono',http),document.createTextNode(label));
+      }else status.textContent=code===28?'请求超时':outcome;
+      status.title=outcome;
+      result.append(status);
+      const summary=el('div','probe-summary');
+      if(p.remote_ip){
+        const peer=el('span','probe-peer mono',p.remote_ip);
+        peer.title=`对端 IP：${p.remote_ip}`;
+        peer.setAttribute('aria-label',peer.title);
+        summary.append(peer);
+        if(isFakeIP(p.remote_ip))summary.append(el('span','metric-badge fake-ip','Fake-IP'));
+      }else if(Number.isInteger(code)&&code>0){
+        summary.append(el('span','mono',`curl ${code}`));
+      }
+      if(summary.childElementCount)result.append(summary);
+
+      const latency=el('td','latency mono');
+      const elapsed=Number.isFinite(p.latency_ms)&&p.latency_ms>=0?p.latency_ms:null;
+      latency.append(el('span','',elapsed===null?'—':`${Math.round(elapsed)} ms`));
+      const bar=el('span','latency-bar'),fill=el('span');
+      if(elapsed!==null){
+        fill.style.setProperty('--ratio',String(elapsed/longest));
+        bar.setAttribute('aria-hidden','true');
+        bar.append(fill);latency.append(bar);
+      }
+
+      const cell=el('td','probe-tools'),tools=el('div','probe-tool-group');
+      const button=el('button','probe-tool probe-chevron');
+      button.append(document.createTextNode('详情'),icon('chevron'));
+      button.setAttribute('aria-label',`展开 ${host} 的测试详情`);
+      button.setAttribute('aria-expanded','false');
+      button.setAttribute('aria-controls',`probe-detail-${i}`);
+      const retry=el('button','probe-tool','复查');
+      retry.dataset.recheck='1';
+      retry.setAttribute('aria-label',`复查 ${host}`);
+      retry.disabled=!!(state.busy||state.monitoring||pending||!prefsInitialized);
+      retry.addEventListener('click',()=>recheckTarget(p.target));
+      tools.append(button,retry);cell.append(tools);
+      row.append(target,result,latency,cell);
+
+      const detailRow=el('tr','probe-detail-row');
+      detailRow.hidden=true;
+      detailRow.id=`probe-detail-${i}`;
+      const detail=el('td');detail.colSpan=4;
+      const panel=el('div','probe-detail-panel'),stages=el('div','probe-stages');
+      const timings=probeTimings(p),lastTime=Math.max(1,...timings.map(([,value])=>value??0));
+      timings.forEach(([label,value])=>{
+        const stage=el('div','probe-stage'),track=el('span','latency-bar'),marker=el('span');
+        marker.style.setProperty('--ratio',String((value??0)/lastTime));
+        track.setAttribute('aria-hidden','true');
+        track.append(marker);
+        stage.append(el('span','',label),el('strong','mono',value===null?'未取得':`${value} ms`),track);
+        stages.append(stage);
+      });
+      const routeDetail=noExplicitProxy?'未给 curl 指定 HTTP 或 SOCKS 代理。系统 VPN／TUN 仍可能转发这次请求。':`${routeLabel}${p.proxy_address?` · ${p.proxy_address}`:''}。`;
+      const facts=el('dl','probe-facts');
+      for(const [label,value] of [['结果',outcome],['网址',p.target||'—'],['连接方式',routeDetail],['对端 IP',p.remote_ip||'未取得'],['退出码',Number.isInteger(code)?`curl ${code}`:'未取得']]){
+        facts.append(el('dt','',label),el('dd',label==='对端 IP'||label==='退出码'?'mono':'',value));
+      }
+      const actions=el('div','probe-detail-actions');
+      const copy=el('button','secondary-button','复制错误'),raw=el('button','text-button','原始输出');
+      copy.addEventListener('click',()=>copyToolText(safeProbeText({...p,returncode:code}),'已复制技术结果与错误码，不含网址、IP 或原始日志。'));
+      raw.addEventListener('click',()=>openEvidence(`probe_${p.route}_${p.target}`));
+      actions.append(copy,raw);
+      panel.append(stages,el('p','field-help','curl 累计时点，从请求开始计时，不能相加。0 ms 可能表示此阶段未执行。'),facts);
+      if(p.remote_ip)panel.append(el('p','field-help',isFakeIP(p.remote_ip)?'该对端属于基准测试保留网段，常用于 Fake-IP。':'显式代理请求的对端可能是本机代理。'));
+      if(p.detail||source?.error)panel.append(el('pre','probe-raw',[p.detail,source?.error].filter(Boolean).join('\n')));
+      panel.append(actions);detail.append(panel);detailRow.append(detail);
+      button.addEventListener('click',()=>{
+        const open=button.getAttribute('aria-expanded')!=='true';
+        detailRow.hidden=!open;
+        button.setAttribute('aria-expanded',String(open));
+        button.setAttribute('aria-label',`${open?'收起':'展开'} ${host} 的测试详情`);
+      });
+      root.append(row,detailRow);
     });
     const emptyRow=el('tr','probe-empty-row'),emptyCell=el('td','empty');
-    emptyCell.colSpan=3;emptyRow.append(emptyCell);root.append(emptyRow);
+    emptyCell.colSpan=4;emptyRow.append(emptyCell);root.append(emptyRow);
     applyProbeFilter();
   }
   function runtimeMatches(item,query){return !query||Object.values(item||{}).flat().join(' ').toLowerCase().includes(query.toLowerCase());}
@@ -569,10 +717,10 @@
   }
   function evidenceCategory(e){const text=[e.id,e.label].join(' ').toLowerCase();if(/probe_|网站|curl/.test(text))return 'probe';if(/dns|解析/.test(text))return 'dns';if(/log|日志/.test(text))return 'logs';if(/proxy|vpn|tunnel|代理|隧道/.test(text))return 'proxy';if(/route|ifconfig|interface|netstat|接口|路由|网卡/.test(text))return 'network';return 'other';}
   function renderFindings(items){const all=list(items),hasAssessment=list(sample()?.assessment?.issues).length>0,issues=all.filter(f=>f.level!=='info'&&!/默认流量入口经过隧道/.test(f.title||'')&&(!hasAssessment||!/指定本机代理后收到 HTTP|部分网站测试失败|部分网站返回 HTTP/.test(f.title||'')));const root=$('findings');root.replaceChildren();root.closest('.additional-findings').classList.toggle('hidden',!issues.length);$('finding-count').textContent=issues.length?`${issues.length} 项`:'';if(!issues.length)return;issues.forEach(f=>{const row=el('details',`finding ${statusLevel(f.level)}`),sum=el('summary');sum.append(el('span','finding-title',f.title),el('span','finding-evidence',stringify(f.evidence)));const body=el('div','finding-body');[['检查结果',f.evidence],['可能原因',f.explanation],['排查建议',f.next_step]].forEach(([label,value])=>{if(value){const p=el('p');p.append(el('b','',`${label}：`),document.createTextNode(stringify(value)));body.append(p);}});if(f.search){const b=el('button','text-button','生成可分享的搜索词');b.addEventListener('click',openShare);body.append(b);}row.append(sum,body);root.append(row);});}
-  function renderTimeline(items,samples){renderSampleComparison(samples);const strip=$('sample-strip');strip.replaceChildren();samples.forEach((s,i)=>{const b=el('button',`sample-tick ${statusLevel(s.summary?.level)}${selectedSample===i||(selectedSample===-1&&i===samples.length-1)?' selected':''}`);b.title=`${time(s.timestamp)} · ${s.assessment?.title||s.summary?.title||'检查记录'}`;b.textContent=time(s.timestamp).slice(0,5);b.setAttribute('aria-label',b.title);b.addEventListener('click',()=>{selectedSample=i;render(true);});strip.append(b);});$('timeline-range').textContent=samples.length?`${time(samples[0].timestamp)} — ${time(samples[samples.length-1].timestamp)}`:'尚无记录';$('timeline-hint').classList.toggle('hidden',!samples.length);$('observation-latest').classList.toggle('hidden',!samples.length);$('observation-latest').textContent=samples.length?`最近一次：${samples[samples.length-1].summary?.title||'检查已完成'}`:'';$('observation-counts').textContent=`${samples.length} 次检查 · ${items.length} 条变化与备注`;const root=$('timeline');root.replaceChildren();if(!items.length){root.append(empty('尚未记录到网络设置变化或故障备注。'));return;}items.filter(e=>$('timeline-filter').value==='all'||($('timeline-filter').value==='notes'?e.title==='人工标记':!['人工标记','开始观察','停止观察','观察结束'].includes(e.title))).slice().reverse().forEach(e=>{const row=el('div','timeline-item'),content=el('div');const eventTitle=e.title==='人工标记'?'故障备注':e.title||'记录';let detail=stringify(e.detail);if(e.title==='开始观察')detail=detail.replace(/目标间隔 (\d+) 秒，最长 (\d+) 秒；.*$/,(_,interval,duration)=>`每 ${interval} 秒检查一次，计划观察 ${Number(duration)/60} 分钟。`);content.append(el('strong','',eventTitle),el('p','',detail));row.append(el('time','',time(e.timestamp)),content);root.append(row);});}
+  function renderTimeline(items,samples){renderSampleComparison(samples);const strip=$('sample-strip');strip.replaceChildren();samples.forEach((s,i)=>{const b=el('button',`sample-tick ${statusLevel(s.summary?.level)}${selectedSample===i||(selectedSample===-1&&i===samples.length-1)?' selected':''}`);b.title=`${time(s.timestamp)} · ${s.assessment?.title||s.summary?.title||'检查记录'}`;b.textContent=time(s.timestamp).slice(0,5);b.setAttribute('aria-label',b.title);b.setAttribute('aria-pressed',String(b.classList.contains('selected')));b.addEventListener('click',()=>{selectedSample=i;render(true);strip.children[i]?.focus({preventScroll:true});});strip.append(b);});$('timeline-range').textContent=samples.length?`${time(samples[0].timestamp)} — ${time(samples[samples.length-1].timestamp)}`:'尚无记录';$('timeline-hint').classList.toggle('hidden',!samples.length);$('observation-latest').classList.toggle('hidden',!samples.length);$('observation-latest').textContent=samples.length?`最近一次：${samples[samples.length-1].summary?.title||'检查已完成'}`:'';$('observation-counts').textContent=`${samples.length} 次检查 · ${items.length} 条变化与备注`;const root=$('timeline');root.replaceChildren();if(!items.length){root.append(empty('尚未记录到网络设置变化或故障备注。'));return;}items.filter(e=>$('timeline-filter').value==='all'||($('timeline-filter').value==='notes'?e.title==='人工标记':!['人工标记','开始观察','停止观察','观察结束'].includes(e.title))).slice().reverse().forEach(e=>{const row=el('div','timeline-item'),content=el('div');const eventTitle=e.title==='人工标记'?'故障备注':e.title||'记录';let detail=stringify(e.detail);if(e.title==='开始观察')detail=detail.replace(/目标间隔 (\d+) 秒，最长 (\d+) 秒；.*$/,(_,interval,duration)=>`每 ${interval} 秒检查一次，计划观察 ${Number(duration)/60} 分钟。`);content.append(el('strong','',eventTitle),el('p','',detail));row.append(el('time','',time(e.timestamp)),content);root.append(row);});}
   function evidenceMatches(e,query,onlyProblems){const searchable=[e.label,e.id,Array.isArray(e.command)?e.command.join(' '):e.command,e.output,e.error].join(' ').toLowerCase();return (!query||searchable.includes(query.toLowerCase()))&&(!onlyProblems||e.status!=='ok'||Number(e.returncode)>0);}
-  function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const category=$('evidence-category').value;const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems)&&(category==='all'||evidenceCategory(e)===category));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('details','evidence-item'),sum=el('summary','',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);const copy=el('button','text-button','复制本机命令与输出');copy.title='含本机敏感信息，仅供本机核对；对外分享请使用预览';copy.addEventListener('click',()=>copyToolText(`${meta.textContent}\n${pre.textContent}`,'已复制本机原文，可能包含私人信息。对外分享请使用“搜索与求助”预览。'));d.append(sum,meta,pre,copy);if(query)d.open=true;root.append(d);});}
-  function render(force=false){renderControls();renderSessions();const current=sample(),samples=list(data()?.samples),events=list(data()?.events);const key=JSON.stringify([selectedSession,selectedSample,samples.length,current?.timestamp,events.length,state.error]);if(!force&&key===lastRenderKey)return;lastRenderKey=key;$('sample-time').textContent=current?`${selectedSample>=0?'选中检查 · ':''}${time(current.timestamp,true)}${Number.isFinite(current.duration_ms)?` · 耗时 ${(current.duration_ms/1000).toFixed(1)} 秒`:''}`:'';$('evidence-time').textContent=current?time(current.timestamp,true):'';$('status-symbol').className=`status-symbol ${statusLevel(current?.assessment?.level||current?.summary?.level)}`;renderFacts(current?.facts);renderProbes(current?.probes);renderFindings(current?.findings);renderHeroTargets(current);renderAssessment(current);renderTimeline(events,samples);renderEvidence(current?.evidence);renderProxyRuntime(current?.proxy_runtime);}
+  function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const category=$('evidence-category').value;const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems)&&(category==='all'||evidenceCategory(e)===category));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('details','evidence-item'),sum=el('summary','',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`),icon('chevron'));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);const copy=el('button','text-button','复制本机命令与输出');copy.title='含本机敏感信息，仅供本机核对；对外分享请使用预览';copy.addEventListener('click',()=>copyToolText(`${meta.textContent}\n${pre.textContent}`,'已复制本机原文，可能包含私人信息。对外分享请使用“搜索与求助”预览。'));d.append(sum,meta,pre,copy);if(query)d.open=true;root.append(d);});}
+  function render(force=false){renderControls();renderSessions();const current=sample(),samples=list(data()?.samples),events=list(data()?.events);const key=JSON.stringify([selectedSession,selectedSample,samples.length,current?.timestamp,events.length,state.error]);if(!force&&key===lastRenderKey)return;lastRenderKey=key;$('sample-time').textContent=current?`${selectedSample>=0?'选中检查 · ':''}${time(current.timestamp,true)}${Number.isFinite(current.duration_ms)?` · 耗时 ${(current.duration_ms/1000).toFixed(1)} 秒`:''}`:'';$('evidence-time').textContent=current?time(current.timestamp,true):'';renderFacts(current?.facts);renderProbes(current?.probes);renderFindings(current?.findings);renderHeroTargets(current);renderAssessment(current);renderTimeline(events,samples);renderEvidence(current?.evidence);renderProxyRuntime(current?.proxy_runtime);}
   async function refresh(){if(quitting)return;if(refreshing)return refreshing;clearTimeout(pollTimer);refreshing=(async()=>{try{const next=await api('/api/state');if(!next||typeof next!=='object')throw new Error('本地工具返回了空状态。');state=next;restorePrefs(state.prefs);$('connection-status').textContent='';error(state.error||'');render();}catch(e){error(`无法读取本地工具：${e.message} 已有结果仍可查看；如果工具已退出，请重新启动。`);$('connection-status').textContent='本地连接中断';}finally{refreshing=null;if(!quitting)pollTimer=setTimeout(refresh,2000);}})();return refreshing;}
   async function action(path,body,message,afterSuccess){
     if(pending)return false;
@@ -613,6 +761,7 @@
     $('copy-search').disabled=!shareActionAllowed(sharePreview,reviewed,'search');
     ['copy-summary','copy-agent','export-zip','export-html','export-md'].forEach(id=>$(id).disabled=!shareActionAllowed(sharePreview,reviewed,'support')||(id.startsWith('export-')&&shareDownloading));
     $('share-review-required').classList.toggle('hidden',reviewed);
+    $('share-state').classList.toggle('ok',ready&&reviewed);
     const newData=ready&&count>Number(sharePreview.scope?.sample_count||0);$('share-new-data-wrap').classList.toggle('hidden',!newData);
     $('share-new-data').textContent=newData?'有新检查结果；当前预览仍是生成时的快照。':'';
   }
