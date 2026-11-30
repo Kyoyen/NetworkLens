@@ -123,6 +123,7 @@ def validate_share_options(options=None):
     context = options.get('context', '')
     if not isinstance(context, str) or len(context) > 500:
         raise ValueError('问题说明请输入不超过 500 个字的文字。')
+    reject_credentials(context)
     result['context'] = context.strip()
     return result
 
@@ -502,12 +503,18 @@ def _prepare_share(data, options=None):
     if unknown_fields:
         removed.append(str(unknown_fields) + ' 项无法确认含义的旧配置字段未分享。')
     manual = validate_manual_proxy(data['manual_proxy']) if data.get('manual_proxy') else {}
+    if manual.get('rule'):
+        if options['include_proxy_details']:
+            included.append('包含清理后的手动命中规则文字（域名按分享选项处理）')
+            warnings.append('手动命中规则是自由文字，请核对其中的私人信息。')
+        else:
+            removed.append('手动命中规则的文字未分享')
+            del manual['rule']
+    shared_manual = {}
     if any(manual.values()):
-        hide_node = manual['node'] and not (options['include_connections'] or options['include_proxy_details'])
+        hide_node = manual['node'] and not options['include_proxy_details']
         if hide_node:
-            node_alias = redactor.alias(manual['node'], '节点')
-            manual['rule'] = manual['rule'].replace(manual['node'], node_alias)
-            manual['node'] = node_alias
+            manual['node'] = redactor.alias(manual['node'], '节点')
         shared_manual = {key: redactor.text(value) for key, value in manual.items()}
         shared_manual['source'] = '手动补充'
         included.append('手动补充的代理信息')
@@ -516,9 +523,7 @@ def _prepare_share(data, options=None):
                 removed.append('手动补充的节点名称已替换为代号')
             else:
                 included.append('保留手动补充的节点名称（其余脱敏规则仍适用）')
-        warnings.append('手动补充由用户填写，请核对软件名、节点和规则是否适合分享。')
-    else:
-        shared_manual = {}
+        warnings.append('手动补充由用户填写，请核对保留的文字是否适合分享。')
     scope = {'started': samples[0]['timestamp'] if samples else '', 'ended': samples[-1]['timestamp'] if samples else '', 'sample_count': len(samples)}
     privacy = {'included': included, 'removed': removed, 'warnings': warnings,
                'options': {k: options[k] for k in _SHARE_FLAGS},

@@ -26,7 +26,9 @@ class ProxyRuntimeTests(unittest.TestCase):
  def test_only_loopback(self):
   for bad in ['evil.com:9090','http://user:pass@127.0.0.1:9090','https://127.0.0.1:9090','127.0.0.1:9090/evil','0.0.0.0:9090']:
    with self.assertRaises(ValueError):loopback_endpoint(bad)
-  self.assertEqual(loopback_endpoint('127.0.0.1:9090'),'http://127.0.0.1:9090')
+  self.assertEqual(loopback_endpoint('127.0.0.1:9090'),('http://127.0.0.1:9090',))
+  self.assertEqual(loopback_endpoint('[0:0:0:0:0:0:0:1]:9090'),('http://[::1]:9090',))
+  self.assertEqual(loopback_endpoint('localhost:9090'),('http://127.0.0.1:9090','http://[::1]:9090'))
  def test_limits(self):
   def fetch(e,s,p):return {'mode':'global','connections':[{}]*150,'proxies':{}}
   r=snapshot('Stash','http://127.0.0.1:9090','',fetch)
@@ -91,6 +93,29 @@ class LocalControllerTests(unittest.TestCase):
         self.assertIn('无法确认运行状态', client['reason'])
 
     @patch('netlens.proxy_runtime.verify_owner')
+    @patch('netlens.proxy_runtime.snapshot', return_value={'status': 'ok'})
+    @patch('netlens.proxy_runtime.process_output')
+    def test_stash_runtime_distinguishes_tunnel_and_app_from_extensions(self, processes, snapshot_call, verify):
+        stash = self.home / 'Library/Group Containers/group.ws.stash.app/Library/Preferences/group.ws.stash.app.plist'
+        stash.parent.mkdir(parents=True)
+        stash.write_bytes(plistlib.dumps({'stash-device-secret': 'synthetic-secret'}))
+        processes.return_value = '\n'.join([
+            '/Applications/Stash.app/Contents/PlugIns/StashWidgetExtension.appex/Contents/MacOS/StashWidgetExtension',
+            '/Applications/Stash.app/Contents/PlugIns/StashIntents.appex/Contents/MacOS/StashIntents',
+        ])
+        client, = collect_proxy_runtime(self.home)['clients']
+        self.assertEqual(client['status'], 'not_running')
+        verify.assert_not_called()
+        snapshot_call.assert_not_called()
+        for process in ('stashtunnel', '/Applications/Stash.app/Contents/MacOS/Stash'):
+            with self.subTest(process=process):
+                processes.return_value = process
+                client, = collect_proxy_runtime(self.home)['clients']
+                self.assertEqual(client['status'], 'ok')
+        self.assertEqual(verify.call_count, 2)
+        snapshot_call.assert_called_with('Stash', 'http://127.0.0.1:9090', 'synthetic-secret')
+
+    @patch('netlens.proxy_runtime.verify_owner')
     @patch('netlens.proxy_runtime.process_output', return_value='verge-mihomo')
     def test_clash_http_snapshot_retries_legacy_config_after_401(self, processes, verify):
         self.write_config('config.yaml', '127.0.0.1:9002')
@@ -137,17 +162,91 @@ class LocalControllerTests(unittest.TestCase):
                 run.side_effect = [Mock(returncode=1, stdout=''), Mock(returncode=0, stdout=listener + '\n' + other)]
                 with self.assertRaises(ValueError):
                     verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
-        run.reset_mock(side_effect=True)
-        run.return_value = Mock(returncode=0, stdout='cunrelated\n')
+        executable.side_effect = None
+        executable.return_value = '/Applications/Clash Verge.app/verge-mihomo'
+        for pid in (456, 789):
+            with self.subTest(wildcard_pid=pid):
+                wildcard = netstat_row('*.9090', 'LISTEN', f'verge-mihomo:{pid}')
+                run.side_effect = [Mock(returncode=1, stdout=''), Mock(returncode=0, stdout=listener + '\n' + wildcard)]
+                if pid == 456:
+                    verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+                else:
+                    with self.assertRaises(ValueError):
+                        verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+
+    @patch('netlens.proxy_runtime.process_executable', return_value='/Applications/Clash Verge.app/verge-mihomo')
+    @patch('netlens.proxy_runtime.process_output')
+    def test_netstat_matches_target_address_and_family_independently(self, output, executable):
+        for target, family, local, other_family, other in (
+            ('http://127.0.0.1:9090', 'tcp4', '127.0.0.1', 'tcp6', '::1'),
+            ('http://[::1]:9090', 'tcp6', '::1', 'tcp4', '127.0.0.1'),
+        ):
+            ignored = '\n'.join([
+                f'{other_family} 0 0 {other}.9090 *.* LISTEN 0 0 0 0 unrelated:123',
+                f'{other_family} 0 0 *.9090 *.* LISTEN 0 0 0 0 unrelated:123',
+                f'{family} 0 0 192.0.2.1.9090 *.* LISTEN 0 0 0 0 unrelated:123',
+                f'tcp46 0 0 {other}.9090 *.* LISTEN 0 0 0 0 unrelated:123',
+            ])
+            for listener_family in (family, 'tcp46'):
+                for bind in (local, '*'):
+                    with self.subTest(target=target, listener_family=listener_family, bind=bind):
+                        listener = f'{listener_family} 0 0 {bind}.9090 *.* LISTEN 0 0 0 0 mihomo:456'
+                        output.side_effect = ['', ignored + '\n' + listener]
+                        executable.reset_mock()
+                        verify_owner(target, 'Clash Verge Rev')
+                        executable.assert_called_once_with(456)
+            with self.subTest(target=target, listener='missing'), self.assertRaises(ValueError):
+                output.side_effect = ['', ignored]
+                verify_owner(target, 'Clash Verge Rev')
+
+    @patch('netlens.proxy_runtime.process_executable')
+    @patch('netlens.proxy_runtime.process_output')
+    def test_lsof_checks_exact_address_and_validates_executable(self, output, executable):
+        output.return_value = ('p123\nf1\ntIPv6\nn[::1]:9090\n'
+                               'p234\nf1\ntIPv4\nn127.0.0.2:9090\n'
+                               'p456\nf1\ntIPv4\nn127.0.0.1:9090\n')
+        executable.return_value = '/Applications/Clash Verge.app/verge-mihomo'
+        verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+        executable.assert_called_once_with(456)
+        output.assert_called_once()
+        executable.return_value = '/untrusted/verge-mihomo'
+        with self.assertRaisesRegex(ValueError, 'controller_owner_unknown'):
+            verify_owner('http://[::1]:9090', 'Clash Verge Rev')
+        executable.assert_called_with(123)
+
+    @patch('netlens.proxy_runtime.process_executable', return_value='/Applications/Clash Verge.app/verge-mihomo')
+    @patch('netlens.proxy_runtime.process_output')
+    def test_lsof_ipv6_wildcard_needs_netstat_to_verify_ipv4(self, output, executable):
+        lsof = 'p456\nf1\ntIPv6\nn*:9090\n'
+        output.side_effect = [lsof, 'tcp6 0 0 *.9090 *.* LISTEN 0 0 0 0 mihomo:456']
         with self.assertRaises(ValueError):
             verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
-        self.assertEqual(run.call_count, 1)
+        executable.assert_not_called()
+        output.side_effect = [lsof, 'tcp46 0 0 *.9090 *.* LISTEN 0 0 0 0 mihomo:456']
+        verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+        executable.assert_called_once_with(456)
+
+    @patch('netlens.proxy_runtime.snapshot', return_value={'status': 'ok'})
+    @patch('netlens.proxy_runtime.process_executable')
+    @patch('netlens.proxy_runtime.process_output')
+    def test_localhost_sends_secret_only_to_verified_ipv6_listener(self, output, executable, snapshot_call):
+        self.write_config('config.yaml', 'localhost:9002')
+        listener = 'tcp6 0 0 ::1.9002 *.* LISTEN 0 0 0 0 mihomo:456'
+        executable.side_effect = {123: '/usr/bin/unrelated', 456: '/Applications/Clash Verge.app/verge-mihomo'}.get
+        for ipv4 in ('', '\ntcp4 0 0 *.9002 *.* LISTEN 0 0 0 0 unrelated:123'):
+            with self.subTest(ipv4=bool(ipv4)):
+                output.side_effect = ['verge-mihomo', '', listener + ipv4, '', listener + ipv4]
+                snapshot_call.reset_mock()
+                client, = collect_proxy_runtime(self.home)['clients']
+                self.assertEqual(client['status'], 'ok')
+                snapshot_call.assert_called_once_with('Clash Verge Rev', 'http://[::1]:9002', 'config.yaml-private')
 
     @patch('netlens.proxy_runtime.snapshot')
+    @patch('netlens.proxy_runtime.process_executable', return_value='/usr/bin/unrelated')
     @patch('netlens.proxy_runtime.process_output')
-    def test_tcp_controller_ownership_failure_sends_no_request(self, processes, snapshot_call):
+    def test_tcp_controller_ownership_failure_sends_no_request(self, processes, executable, snapshot_call):
         self.write_config('config.yaml', '127.0.0.1:9002')
-        processes.side_effect = ['verge-mihomo', 'cunrelated\n']
+        processes.side_effect = ['verge-mihomo', 'p123\nf1\ntIPv4\nn127.0.0.1:9002\n']
         client, = collect_proxy_runtime(self.home)['clients']
         self.assertTrue(client['running'])
         self.assertEqual(client['status'], 'unknown')

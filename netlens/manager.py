@@ -123,6 +123,7 @@ class Manager:
         self.session_id = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
         self.samples, self.events = [], []
         self.manual_proxy = {}
+        self._session_written = False
         self.started = now()
 
     def _path(self, session=None):
@@ -163,9 +164,20 @@ class Manager:
             fd, self._session_lock_fd = self._session_lock_fd, None
             self._release_session_lock(self._path().with_suffix('.lock'), fd)
 
+    def _lock_session_for_write(self):
+        if self._session_lock_fd is not None:
+            return
+        path = self._path()
+        self._session_lock_fd = self._acquire_session_lock(path.with_suffix('.lock'))
+        if (self._session_written or self.samples or self.events) and not path.exists():
+            self._release_session_lock_if_idle()
+            self._new_session()
+            self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
+
     def _append(self, kind, data):
         path = self._path()
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        self._session_written = True
         with os.fdopen(fd, 'a', encoding='utf-8') as f:
             f.write(json.dumps({'kind': kind, 'data': data}, ensure_ascii=False) + '\n')
             f.flush()
@@ -181,14 +193,22 @@ class Manager:
         if not text or len(text) > 500:
             raise ValueError('标记请输入 1–500 个字')
         with self.lock:
-            self._event('人工标记', text)
+            self._lock_session_for_write()
+            try:
+                self._event('人工标记', text)
+            finally:
+                self._release_session_lock_if_idle()
 
     def set_manual_proxy(self, data):
         manual = validate_manual_proxy(data)
         with self.lock:
-            self._append('manual_proxy', {'timestamp': now(), 'manual_proxy': manual})
-            self.manual_proxy = manual if any(manual.values()) else {}
-            self._invalidate_share_reviews(self.session_id)
+            self._lock_session_for_write()
+            try:
+                self._append('manual_proxy', {'timestamp': now(), 'manual_proxy': manual})
+                self.manual_proxy = manual if any(manual.values()) else {}
+                self._invalidate_share_reviews(self.session_id)
+            finally:
+                self._release_session_lock_if_idle()
 
     def _invalidate_share_reviews(self, session_id):
         self._share_reviews = {key: review for key, review in self._share_reviews.items()
@@ -276,12 +296,7 @@ class Manager:
     def _launch(self, opts):
         collector_opts = {key: opts[key] for key in ('targets', 'extra_proxy', 'include_logs')}
         self.worker = threading.Thread(target=self._collect, args=(copy.deepcopy(collector_opts),), daemon=True)
-        if self._session_lock_fd is None:
-            self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
-            if (self.samples or self.events) and not self._path().exists():
-                self._release_session_lock_if_idle()
-                self._new_session()
-                self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
+        self._lock_session_for_write()
         self.busy = True
         self.error = ''
         try:

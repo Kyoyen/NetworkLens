@@ -167,7 +167,11 @@ assert(source.includes("include_connections:$('share-connections').checked"));
 vm.runInContext(section('  function shareOptions()', '  function invalidateShare(){'),sandbox);
 for(const enabled of [false,true]){
  sandbox.$('share-proxy-details').checked=enabled;
- assert.equal(sandbox.shareOptions().include_proxy_details,enabled);
+ for(const connections of [false,true]){
+  sandbox.$('share-connections').checked=connections;
+  assert.equal(sandbox.shareOptions().include_proxy_details,enabled);
+  assert.equal(sandbox.shareOptions().include_connections,connections);
+ }
 }
 sandbox.prefsInitialized=false;sandbox.editedPrefs=new Set(['targets']);sandbox.renderTargetScope=()=>{};
 sandbox.$('targets').value='https://edited.example/';
@@ -200,6 +204,8 @@ for(const m of source.matchAll(/\$\('([^']+)'\)/g))assert(ids.includes(m[1]),`mi
 for(const field of ['software','mode','node','rule'])assert(ids.includes(`manual-proxy-${field}`));
 assert.match(html,/<input id="share-proxy-details"[^>]*role="switch"[^>]*>/);
 assert.doesNotMatch(html,/<input id="share-proxy-details"[^>]*\bchecked\b/);
+assert.match(html,/<strong>分享手动节点原名与命中规则<\/strong>/);
+assert.match(html,/<small id="share-proxy-details-hint">关闭时用节点代号，隐藏手动规则文字<\/small>/);
 assert.match(html,/<textarea id="share-search-text"[^>]*rows="4"/);
 assert.match(html,/<button id="observe-results" class="secondary-button"/);
 assert.match(html,/<button id="target-bulk-toggle"[^>]*aria-expanded="false" aria-controls="target-bulk"/);

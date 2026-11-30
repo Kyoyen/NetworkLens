@@ -606,7 +606,7 @@
     const invalidContext=containsCredentials($('share-context').value);
     $('share-context').setAttribute('aria-invalid',String(invalidContext));
     showInputError('share-context-error',invalidContext?credentialWarning:'');
-    $('share-proxy-details-hint').textContent=$('share-connections').checked?'开启连接明细时也会保留手动节点名':'关闭时替换为 [节点-1]';
+    $('share-proxy-details-hint').textContent=$('share-proxy-details').checked?'保留节点原名，分享清理后的规则文字。域名按上方选项处理':'关闭时用节点代号，隐藏手动规则文字';
     $('share-refresh').disabled=invalidContext||pending||shareGenerating;
     $('share-generate').disabled=!count||invalidContext||pending||shareGenerating;$('share-generate').textContent=shareGenerating?'正在生成…':ready?'重新生成':'生成求助资料';
     $('share-pending').textContent=shareGenerating?'仅在本机处理，正在隐藏身份信息。':ready?'修改后请重新生成。':'仅在本机处理，不会自动发送。';

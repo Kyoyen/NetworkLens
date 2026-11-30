@@ -19,7 +19,6 @@ import urllib.request
 from urllib.parse import urlsplit
 
 LIMIT = 2 * 1024 * 1024
-EXPECTED = {'Stash': ('stash',), 'Clash Verge Rev': ('clash', 'mihomo', 'verge')}
 CLASH_INSTALL_ROOTS = (
     Path('/Applications/Clash Verge.app'),
     Path('/Library/Application Support/clash-verge-service'),
@@ -47,14 +46,19 @@ def scalar(value):
 
 
 def loopback_endpoint(value):
+    """Return numeric candidates so resolving localhost cannot redirect a request."""
     if not isinstance(value, str): raise ValueError('controller')
     parsed = urlsplit(value if '://' in value else 'http://' + value)
     if parsed.scheme != 'http' or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('','/'):
         raise ValueError('controller')
-    if parsed.hostname != 'localhost' and not ipaddress.ip_address(parsed.hostname or '').is_loopback: raise ValueError('controller')
     if not parsed.port: raise ValueError('controller')
-    # Use a numeric loopback address so resolving localhost cannot redirect a request.
-    return f'http://127.0.0.1:{parsed.port}' if parsed.hostname == 'localhost' else f'http://{parsed.netloc}'
+    if parsed.hostname == 'localhost':
+        return (f'http://127.0.0.1:{parsed.port}', f'http://[::1]:{parsed.port}')
+    address = ipaddress.ip_address(parsed.hostname or '')
+    if not address.is_loopback or getattr(address, 'ipv4_mapped', None) or getattr(address, 'scope_id', None):
+        raise ValueError('controller')
+    host = f'[{address}]' if address.version == 6 else str(address)
+    return (f'http://{host}:{parsed.port}',)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -123,7 +127,11 @@ def process_output(args):
 
 
 def expected_owner(name, app):
-    return any(keyword in Path(name).name.lower() for keyword in EXPECTED[app])
+    if app == 'Stash':
+        name = name.lower()
+        return (Path(name).name == 'stashtunnel'
+                or name.endswith('/stash.app/contents/macos/stash'))
+    return any(keyword in Path(name).name.lower() for keyword in ('clash', 'mihomo', 'verge'))
 
 
 def trusted_executable(value, app):
@@ -135,7 +143,7 @@ def trusted_executable(value, app):
     except (OSError, RuntimeError, ValueError):
         return False
     roots = INSTALL_ROOTS.get(app, ())
-    return (expected_owner(executable.name, app)
+    return (expected_owner(str(executable), app)
             and any(root in executable.parents for root in roots))
 
 
@@ -218,40 +226,65 @@ def snapshot(app, endpoint, secret, fetch=request):
     return out
 
 
-def _netstat_matches_port(address, port):
-    host, sep, addr_port = address.rpartition('.')
-    return sep == '.' and addr_port == str(port) and host in ('127.0.0.1', '::1', '*', 'localhost')
+def _lsof_listener_pids(address, port):
+    output = process_output(['/usr/sbin/lsof', '-nP', '-iTCP:' + port, '-sTCP:LISTEN', '-F', 'pftn'])
+    pids = set()
+    pid = family = ''
+    for line in output.splitlines():
+        field, value = line[:1], line[1:]
+        if field == 'p':
+            pid, family = value, ''
+        elif field == 'f':
+            family = ''
+        elif field == 't':
+            family = value
+        elif field == 'n':
+            host, _, listener_port = value.rpartition(':')
+            host = host.removeprefix('[').removesuffix(']')
+            if listener_port != port:
+                continue
+            if address.version == 4 and family == 'IPv6' and host == '*':
+                # lsof does not distinguish an IPv6-only wildcard from a dual-stack one.
+                return set()
+            if family == f'IPv{address.version}' and host in (str(address), '*'):
+                if not re.fullmatch(r'[1-9]\d*', pid):
+                    raise ValueError('controller_owner_unknown')
+                pids.add(int(pid))
+    return pids
 
 
 def verify_owner(endpoint, app):
     """Only send saved controller credentials to the expected local application."""
-    port = urlsplit(endpoint).port
-    output = process_output(['/usr/sbin/lsof', '-nP', '-iTCP:' + str(port), '-sTCP:LISTEN', '-F', 'c'])
-    owners = [line[1:] for line in output.splitlines() if line.startswith('c')]
-    if owners:
-        if any(not expected_owner(owner, app) for owner in owners):
-            raise ValueError('controller_owner_unknown')
-        return
+    parsed = urlsplit(endpoint)
+    address = ipaddress.ip_address(parsed.hostname or '')
+    port = str(parsed.port)
+    pids = _lsof_listener_pids(address, port)
+    if not pids:
+        pids = _netstat_listener_pids(address, port)
+    if len(pids) != 1:
+        raise ValueError('controller_owner_unknown')
+    try:
+        exe = process_executable(pids.pop())
+    except OSError as exc:
+        raise ValueError('controller_owner_unknown') from exc
+    if not trusted_executable(exe, app):
+        raise ValueError('controller_owner_unknown')
+
+
+def _netstat_listener_pids(address, port):
     output = process_output(['/usr/sbin/netstat', '-anv', '-p', 'tcp'])
-    pids = []
+    pids = set()
+    families = (f'tcp{address.version}', 'tcp46')
     for line in output.splitlines():
         fields = line.split(maxsplit=6)
-        if (len(fields) >= 6 and fields[0] in ('tcp', 'tcp4', 'tcp6', 'tcp46')
-                and _netstat_matches_port(fields[3], port) and fields[5] == 'LISTEN'):
+        if (len(fields) >= 6 and fields[0] in families and fields[5] == 'LISTEN'
+                and fields[3] in (f'{address}.{port}', f'*.{port}')):
             # rxbytes, txbytes, rhiwat, shiwat, then the listener's process:pid.
             owner = re.match(r'^\d+\s+\d+\s+\d+\s+\d+\s+([^:]+):([1-9]\d*)(?:\s|$)', fields[6]) if len(fields) == 7 else None
             if not owner:
                 raise ValueError('controller_owner_unknown')
-            pids.append(int(owner[2]))
-    if not pids:
-        raise ValueError('controller_owner_unknown')
-    for pid in pids:
-        try:
-            exe = process_executable(pid)
-        except OSError as exc:
-            raise ValueError('controller_owner_unknown') from exc
-        if not trusted_executable(exe, app):
-            raise ValueError('controller_owner_unknown')
+            pids.add(int(owner[2]))
+    return pids
 
 
 def client_status(app, status, reason, *, running=True):
@@ -289,15 +322,19 @@ def clash_snapshot(paths, home):
                 pass
         if config.get('external-controller'):
             try:
-                endpoint = loopback_endpoint(config['external-controller'])
-                verify_owner(endpoint, 'Clash Verge Rev')
-                result = snapshot('Clash Verge Rev', endpoint, secret)
+                endpoints = loopback_endpoint(config['external-controller'])
+            except ValueError:
+                continue
+            for endpoint in endpoints:
+                try:
+                    verify_owner(endpoint, 'Clash Verge Rev')
+                    result = snapshot('Clash Verge Rev', endpoint, secret)
+                except (OSError, ValueError):
+                    continue
                 if result['status'] != 'unknown':
                     return result
                 if failed_snapshot is None:
                     failed_snapshot = result
-            except (OSError, ValueError):
-                pass
     return failed_snapshot or client_status('Clash Verge Rev', 'unknown',
         '未能验证本机控制端口或 Unix socket 的归属，请核对软件中的控制接口设置。')
 

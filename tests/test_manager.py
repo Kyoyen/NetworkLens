@@ -7,6 +7,7 @@ import threading
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 from netlens.manager import Manager
 from netlens.report import Redactor, export_report
 
@@ -435,6 +436,60 @@ else:
         self.assertNotEqual(self.m.session_id, old_sid)
         self.assertFalse(self.m._path(old_sid).exists())
         self.assertEqual(len(self.m.state()['samples']), 1)
+
+    def test_manual_writes_switch_session_after_cross_instance_deletion(self):
+        other = Manager(self.temp.name, sample)
+        manual = {'node': '东京'}
+        for seed in ('samples', 'events', 'cleared_manual_only'):
+            for kind, write in (
+                ('event', lambda: self.m.note('新备注')),
+                ('manual_proxy', lambda: self.m.set_manual_proxy(manual)),
+            ):
+                with self.subTest(seed=seed, kind=kind):
+                    self.m._new_session()
+                    if seed == 'samples':
+                        self.m.collect()
+                        self.m.worker.join(2)
+                    elif seed == 'events':
+                        self.m.note('旧备注')
+                    else:
+                        self.m.set_manual_proxy(manual)
+                        self.m.set_manual_proxy({})
+                    old_sid = self.m.session_id
+                    other.delete_session(old_sid)
+                    write()
+                    new_sid = self.m.session_id
+                    self.assertNotEqual(new_sid, old_sid)
+                    self.assertFalse(self.m._path(old_sid).exists())
+                    self.assertFalse(self.m._path(old_sid).with_suffix('.lock').exists())
+                    self.assertFalse(self.m._path(new_sid).with_suffix('.lock').exists())
+                    row = json.loads(self.m._path(new_sid).read_text())
+                    self.assertEqual(row['kind'], kind)
+                    saved = other.history(new_sid)
+                    self.assertEqual(saved['samples'], [])
+                    if kind == 'event':
+                        self.assertEqual([e['detail'] for e in saved['events']], ['新备注'])
+                    else:
+                        self.assertEqual(saved['manual_proxy']['node'], '东京')
+
+    def test_manual_writes_hold_the_session_lock_through_append(self):
+        self.m.note('已有记录')
+        sid = self.m.session_id
+        other = Manager(self.temp.name, sample)
+        append = self.m._append
+
+        def assert_locked(kind, data):
+            with self.assertRaisesRegex(ValueError, '另一实例'):
+                other.delete_session(sid)
+            append(kind, data)
+
+        with patch.object(self.m, '_append', side_effect=assert_locked) as guarded:
+            self.m.note('检查锁')
+            self.m.set_manual_proxy({'node': '东京'})
+        self.assertEqual(guarded.call_count, 2)
+        self.assertEqual(self.m.session_id, sid)
+        other.delete_session(sid)
+        self.assertFalse(self.m._path(sid).exists())
 
 
 class RedactionTest(unittest.TestCase):

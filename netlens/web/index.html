@@ -112,7 +112,7 @@ https://chatgpt.com/</textarea>
 <label class="switch-row"><span><strong>保留域名</strong><small>可能识别公司或内部系统</small></span><input id="share-domains" type="checkbox" role="switch"></label>
 <label class="switch-row"><span><strong>包含故障备注</strong><small>自填的人名、业务内容需核对</small></span><input id="share-notes" type="checkbox" role="switch"></label>
 <label class="switch-row"><span><strong>包含代理连接快照</strong><small>反映访问网站与连接时间</small></span><input id="share-connections" type="checkbox" role="switch"></label>
-<label class="switch-row"><span><strong>保留手动节点与规则详情</strong><small id="share-proxy-details-hint">关闭时替换为 [节点-1]</small></span><input id="share-proxy-details" type="checkbox" role="switch" aria-describedby="share-proxy-details-hint"></label>
+<label class="switch-row"><span><strong>分享手动节点原名与命中规则</strong><small id="share-proxy-details-hint">关闭时用节点代号，隐藏手动规则文字</small></span><input id="share-proxy-details" type="checkbox" role="switch" aria-describedby="share-proxy-details-hint"></label>
 <label class="switch-row"><span><strong>包含原始命令输出</strong><small>日志可能带有私人信息</small></span><input id="share-raw" type="checkbox" role="switch"></label>
 </div><details class="share-policy-details"><summary>默认隐藏什么？</summary><p>默认隐藏网址、IP、设备与节点标识，不附备注、代理连接快照和原始输出。自动清理无法识别全部自由文本，发给 AI 也属于分享。</p></details>
 <button id="share-generate" class="primary generate-button">生成求助资料</button><p id="share-pending" class="field-help"></p><p id="share-error" class="notice error hidden" role="alert"></p>

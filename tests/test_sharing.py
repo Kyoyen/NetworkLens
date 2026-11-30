@@ -1,5 +1,6 @@
 import copy
 import json
+from pathlib import Path
 import tempfile
 import unittest
 import zipfile
@@ -118,7 +119,7 @@ class ShareTests(unittest.TestCase):
     def test_preview_matches_every_shared_text_and_does_not_modify_input(self):
         data = fixture()
         before = copy.deepcopy(data)
-        options = {'context': 'https://private.corp.example.com/client-A Login failed; token=PRIVATE_CONTEXT'}
+        options = {'context': 'https://private.corp.example.com/client-A Login failed'}
         preview = share_preview(data, options)
         files = self.archive(data, options)
         for name, key in [('搜索关键词.txt', 'search_text'), ('问题描述.txt', 'question_text'), ('交给Agent.md', 'agent_prompt')]:
@@ -126,9 +127,24 @@ class ShareTests(unittest.TestCase):
             self.assertIn(preview[key], preview['preview_text'])
         self.assertIn(files['evidence.json'], preview['preview_text'])
         self.assertEqual(json.loads(files['分享内容说明.json']), {'scope': preview['scope'], 'privacy': preview['privacy']})
-        self.assertNotIn('PRIVATE_CONTEXT', '\n'.join(files.values()))
+        self.assertIn('Login failed', files['问题描述.txt'])
         self.assertNotIn('client-A', '\n'.join(files.values()))
         self.assertEqual(data, before)
+
+    def test_credentials_in_context_are_rejected_for_preview_and_all_exports(self):
+        data = fixture()
+        for context in ('Login failed; token=PRIVATE_CONTEXT', 'Cookie: session=abc',
+                        'Set-Cookie: sid=abc', 'https://subscription.example.com/subscribe',
+                        'https://example.com/path?%74oken%3DPRIVATE_CONTEXT',
+                        'https://user:password@example.com/'):
+            with self.subTest(context=context), tempfile.TemporaryDirectory() as folder:
+                options = {'context': context}
+                with self.assertRaisesRegex(ValueError, '请移除凭据'):
+                    share_preview(data, options)
+                for fmt in ('zip', 'md', 'html'):
+                    with self.assertRaisesRegex(ValueError, '请移除凭据'):
+                        export_report(data, folder, fmt, options)
+                self.assertEqual(list(Path(folder).iterdir()), [])
 
     def test_http_errors_are_not_reported_as_disconnects(self):
         data = fixture()
@@ -310,7 +326,8 @@ class ShareTests(unittest.TestCase):
         self.assertEqual(manual['mode'], 'pac')
         self.assertEqual(manual['source'], '手动补充')
         self.assertEqual(manual['node'], '[节点-1]')
-        self.assertRegex(manual['rule'], r'^匹配\[域名-\d+\]$')
+        self.assertNotIn('rule', manual)
+        self.assertIn('手动命中规则的文字未分享', preview['privacy']['removed'])
         files = self.archive(data)
         self.assertEqual(json.loads(files['evidence.json'])['manual_proxy'], manual)
         self.assertEqual(files['问题描述.txt'], preview['question_text'])
@@ -318,51 +335,55 @@ class ShareTests(unittest.TestCase):
         for filename in ('问题描述.txt', '交给Agent.md', '求助报告.md', 'report.html'):
             self.assertIn('手动补充', files[filename])
             self.assertIn(manual['node'], files[filename])
-            self.assertIn(manual['rule'], files[filename])
+            self.assertNotIn('匹配', files[filename])
         self.assertNotIn('Private Node', preview['preview_text'])
         self.assertNotIn('only-manual.example.com', preview['preview_text'])
         self.assertEqual(data, original)
 
-    def test_manual_node_and_rule_domains_have_independent_opt_ins(self):
+    def test_only_manual_details_opt_in_shares_node_name_and_rule(self):
         data = fixture()
         data['manual_proxy'] = dict(software='Shadowrocket', node='Tokyo node', rule='DOMAIN,manual.example.com')
-        domain = share_preview(data, {'include_domains': True})['manual_proxy']
-        self.assertEqual(domain['rule'], 'DOMAIN,manual.example.com')
-        self.assertEqual(domain['node'], '[节点-1]')
-        for flag in ('include_proxy_details', 'include_connections'):
-            with self.subTest(flag=flag):
-                opted_in = share_preview(data, {flag: True})['manual_proxy']
-                self.assertEqual(opted_in['node'], 'Tokyo node')
-                self.assertNotIn('manual.example.com', opted_in['rule'])
+        for options in ({'include_domains': True}, {'include_connections': True},
+                        {'include_domains': True, 'include_connections': True}):
+            with self.subTest(options=options):
+                manual = share_preview(data, options)['manual_proxy']
+                self.assertEqual(manual['node'], '[节点-1]')
+                self.assertNotIn('rule', manual)
+        opted_in = share_preview(data, {'include_proxy_details': True})
+        self.assertEqual(opted_in['manual_proxy']['node'], 'Tokyo node')
+        self.assertRegex(opted_in['manual_proxy']['rule'], r'^DOMAIN,\[域名-\d+\]$')
+        self.assertIn('包含清理后的手动命中规则文字（域名按分享选项处理）', opted_in['privacy']['included'])
         with self.assertRaises(ValueError):
             share_preview(data, {'include_proxy_details': 'true'})
 
-    def test_manual_rule_redacts_dot_prefixed_domains_and_reuses_the_node_alias(self):
+    def test_opted_in_manual_rule_redacts_dot_prefixed_domains_in_preview_and_exports(self):
         host = 'only-manual.internal.example.com'
         node = 'Tokyo private node'
         data = fixture()
         data['manual_proxy'] = dict(node=node, rule=f'DOMAIN-SUFFIX,+.{host},{node} → .{host},{node}')
-        preview = share_preview(data)
+        options = {'include_proxy_details': True}
+        preview = share_preview(data, options)
         manual = preview['manual_proxy']
-        self.assertRegex(manual['rule'],
-                         r'^DOMAIN-SUFFIX,\+\.(\[域名-\d+\]),\[节点-1\] → \.\1,\[节点-1\]$')
-        self.assertEqual(manual['node'], '[节点-1]')
+        self.assertRegex(manual['rule'], rf'^DOMAIN-SUFFIX,\+\.(\[域名-\d+\]),{node} → \.\1,{node}$')
+        self.assertEqual(manual['node'], node)
         self.assertNotIn(host, preview['preview_text'])
-        self.assertNotIn(node, preview['preview_text'])
-        files = self.archive(data)
+        files = self.archive(data, options)
         self.assertEqual(json.loads(files['evidence.json'])['manual_proxy'], manual)
         for filename in ('evidence.json', '问题描述.txt', '交给Agent.md', '求助报告.md', 'report.html'):
             with self.subTest(filename=filename):
                 self.assertNotIn(host, files[filename])
-                self.assertNotIn(node, files[filename])
-        with_domains = share_preview(data, {'include_domains': True})['manual_proxy']['rule']
-        self.assertEqual(with_domains, f'DOMAIN-SUFFIX,+.{host},[节点-1] → .{host},[节点-1]')
-        for flag in ('include_connections', 'include_proxy_details'):
-            with self.subTest(flag=flag):
-                opted_in = share_preview(data, {flag: True})['manual_proxy']
-                self.assertEqual(opted_in['node'], node)
-                self.assertEqual(opted_in['rule'].count(node), 2)
-                self.assertNotIn(host, opted_in['rule'])
+                self.assertIn(manual['rule'], files[filename])
+        with_domains = share_preview(data, {**options, 'include_domains': True})['manual_proxy']['rule']
+        self.assertEqual(with_domains, data['manual_proxy']['rule'])
+
+    def test_rule_only_manual_entry_is_excluded_by_default(self):
+        data = fixture()
+        data['manual_proxy'] = {'rule': '自定义项目规则'}
+        preview = share_preview(data)
+        self.assertNotIn('manual_proxy', preview)
+        self.assertNotIn('自定义项目规则', preview['preview_text'])
+        self.assertIn('手动命中规则的文字未分享', preview['privacy']['removed'])
+        self.assertIn('自定义项目规则', share_preview(data, {'include_proxy_details': True})['question_text'])
 
     def test_inactive_proxy_status_is_preserved_without_zero_connection_claim(self):
         data = runtime_fixture()
