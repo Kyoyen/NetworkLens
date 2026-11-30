@@ -1,5 +1,9 @@
 import json
+import stat
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -162,6 +166,275 @@ class ManagerTest(unittest.TestCase):
         self.m._share_reviews[preview['review_id']]['created'] -= 901
         with self.assertRaisesRegex(ValueError, '过期'):
             self.m.export(review_id=preview['review_id'], reviewed=True)
+
+    def test_manual_proxy_replays_latest_value_without_changing_samples(self):
+        self.m.collect()
+        self.m.worker.join(2)
+        self.m.set_manual_proxy({'software': ' Stash ', 'mode': 'rule', 'node': '大阪', 'rule': 'DomainSuffix,example.net'})
+        first = self.m.state()['manual_proxy']
+        self.assertEqual(first['software'], 'Stash')
+        self.assertNotIn('manual_proxy', self.m.samples[0])
+        self.m.set_manual_proxy({**first, 'node': '东京'})
+        sid = self.m.session_id
+        rows = [json.loads(line) for line in self.m._path().read_text().splitlines()]
+        self.assertEqual([row['kind'] for row in rows], ['sample', 'manual_proxy', 'manual_proxy'])
+        restarted = Manager(self.temp.name, sample)
+        self.assertEqual(restarted.history(sid)['manual_proxy'], {**first, 'node': '东京'})
+        self.assertEqual(restarted.state()['manual_proxy'], {})
+        self.m.set_manual_proxy({})
+        self.assertEqual(restarted.history(sid)['manual_proxy'], {})
+
+    def test_manual_proxy_save_and_clear_invalidate_only_current_session_reviews(self):
+        self.m.collect(); self.m.worker.join(2)
+        historical_session = self.m.session_id
+        historical_review = self.m.prepare_share()['review_id']
+        self.m._new_session()
+        self.m.collect(); self.m.worker.join(2)
+
+        for manual in ({'node': 'Tokyo node'}, {}):
+            with self.subTest(manual=manual):
+                reviews = [self.m.prepare_share()['review_id'] for _ in range(2)]
+                self.m.set_manual_proxy(manual)
+                for review_id in reviews:
+                    with self.assertRaisesRegex(ValueError, '预览已过期'):
+                        self.m.export(review_id=review_id, reviewed=True)
+                self.assertEqual(self.m.prepare_share().get('manual_proxy', {}).get('node'),
+                                 '[节点-1]' if manual else None)
+        self.assertTrue(self.m.export(historical_session, review_id=historical_review, reviewed=True).is_file())
+
+    def test_manual_proxy_validation_rejects_credentials_before_writing(self):
+        values = ['vmess://abc', 'vless://abc', 'SS://abc', 'ssr://abc', 'trojan://abc',
+                  'hysteriav2://abc', 'token=abc', 'secret = abc', 'password=abc', 'Bearer abc',
+                  'https://proxy.example/subscribe', 'https://user:pass@proxy.example/',
+                  'https://proxy.example/?%74oken=abc', 'eyJxyz.header.signature',
+                  '0123456789abcdef0123456789abcdef0123456789abcdef']
+        for value in values:
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, '凭据、密钥或订阅链接'):
+                self.m.set_manual_proxy({'rule': value})
+        for data in ({'mode': 'auto'}, {'node': 123}, {'node': '节点' * 61}, {'rule': 'a\nb'}, {'unknown': ''}):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.m.set_manual_proxy(data)
+        self.assertFalse(self.m._path().exists())
+        self.assertEqual(self.m.state()['manual_proxy'], {})
+
+    def test_prefs_are_saved_on_collect_reloaded_and_validated_before_write(self):
+        self.m.collect({'targets': ['https://example.test'], 'interval': 45, 'include_logs': True})
+        self.m.worker.join(2)
+        self.m.set_prefs({'extra_proxy': 'socks5h://127.0.0.1:7891', 'duration': 120})
+        prefs_path = Path(self.temp.name) / 'prefs.json'
+        saved = json.loads(prefs_path.read_text())
+        self.assertEqual(saved, dict(targets=['https://example.test/'], extra_proxy='socks5h://127.0.0.1:7891',
+                                     interval=45, duration=120, include_logs=True))
+        self.assertEqual(stat.S_IMODE(prefs_path.stat().st_mode), 0o600)
+        self.assertEqual(Manager(self.temp.name, sample).state()['prefs'], saved)
+        for changes in ({'secret': 'demo'}, {'targets': ['https://example.test/%74oken=abc']},
+                        {'extra_proxy': 'http://user:password@127.0.0.1:9000'},
+                        {'duration': 0}, {'include_logs': 'false'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.m.set_prefs(changes)
+        self.assertEqual(json.loads(prefs_path.read_text()), saved)
+
+    def test_explicit_prefs_save_restores_values_after_another_instance_writes(self):
+        self.m.set_prefs({'interval': 45})
+        other = Manager(self.temp.name, sample)
+        other.set_prefs({'interval': 90})
+        self.assertEqual(self.m.state()['prefs']['interval'], 45)
+
+        self.m.set_prefs({'interval': 45})
+
+        self.assertEqual(Manager(self.temp.name, sample).state()['prefs']['interval'], 45)
+
+    def test_collect_without_saving_uses_temporary_options_and_preserves_prefs(self):
+        calls = []
+        self.m.collector = lambda **opts: calls.append(opts) or sample()
+        target = 'https://single.test/'
+        self.m.collect({'targets': [target]}, save_prefs=False)
+        self.m.worker.join(2)
+        path = Path(self.temp.name) / 'prefs.json'
+        self.assertFalse(path.exists())
+
+        self.m.set_prefs({'targets': ['https://first.test/', 'https://second.test/']})
+        before = path.read_bytes()
+        options = dict(targets=[target], extra_proxy='http://127.0.0.1:7890', include_logs=True)
+        self.m.collect(options, save_prefs=False)
+        self.m.worker.join(2)
+        self.assertEqual(calls[-1], options)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(self.m.state()['prefs'], json.loads(before))
+
+    def test_collect_accepts_long_document_path_but_rejects_url_credentials(self):
+        calls = []
+        self.m.collector = lambda **opts: calls.append(opts) or sample()
+        url = 'https://example.com/documentation-for-network-administrators/'
+        self.m.collect({'targets': [url]})
+        self.m.worker.join(2)
+        self.assertEqual(calls[0]['targets'], [url])
+        self.assertEqual(Manager(self.temp.name).state()['prefs']['targets'], [url])
+        for path in ('v2/%73ubscribe', 'token%3Dprivate', 'guide?token=abc', 'sk-abcdefghijklmnop'):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.m.collect({'targets': ['https://example.com/' + path]})
+        self.assertEqual(len(calls), 1)
+
+    def test_sample_now_keeps_observation_and_uses_its_original_settings(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        def blocking_sample(**kwargs):
+            calls.append(kwargs)
+            entered.set()
+            release.wait(2)
+            return sample()
+
+        with self.assertRaisesRegex(ValueError, '持续观察'):
+            self.m.sample_now()
+        self.m.collector = blocking_sample
+        self.m.start({'targets': ['https://first.test'], 'interval': 15, 'duration': 60})
+        self.assertEqual(json.loads((Path(self.temp.name) / 'prefs.json').read_text())['interval'], 15)
+        self.assertTrue(entered.wait(2))
+        event, deadline = self.m.stop_event, self.m.deadline
+        try:
+            with self.assertRaisesRegex(ValueError, '正在采集'):
+                self.m.sample_now()
+        finally:
+            release.set()
+        self.m.worker.join(2)
+        self.m.set_prefs({'targets': ['https://second.test']})
+        self.m.sample_now()
+        self.m.worker.join(2)
+        self.assertEqual([call['targets'] for call in calls], [['https://first.test/']] * 2)
+        self.assertEqual(len(self.m.history()['samples']), 2)
+        self.assertTrue(self.m.monitoring)
+        self.assertIs(self.m.stop_event, event)
+        self.assertFalse(event.is_set())
+        self.assertEqual(self.m.deadline, deadline)
+
+    def test_delete_session_handles_active_current_empty_current_and_history(self):
+        empty = self.m.session_id
+        self.m.delete_session(empty)
+        self.assertNotEqual(self.m.session_id, empty)
+        self.m.collect()
+        self.m.worker.join(2)
+        old = self.m.session_id
+        review = self.m.prepare_share()['review_id']
+        self.assertEqual(self.m.state()['sessions'][0]['id'], old)
+        self.m.start({'interval': 15, 'duration': 60})
+        current = self.m.session_id
+        with self.assertRaisesRegex(ValueError, '当前'):
+            self.m.delete_session(current)
+        for bad in ('../outside', '', None, 1, '２０２６1116-120000-abcdefab'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.m.delete_session(bad)
+        self.m.delete_session(old)
+        self.assertFalse(self.m._path(old).exists())
+        self.assertNotIn(old, self.m._session_meta)
+        with self.assertRaisesRegex(ValueError, '过期'):
+            self.m.export(review_id=review, reviewed=True)
+        self.m.close()
+        self.m.delete_session(current)
+        self.assertFalse(self.m._path(current).exists())
+        self.assertNotEqual(self.m.session_id, current)
+        self.assertEqual(self.m.state()['samples'], [])
+
+    def test_delete_rejects_current_during_single_check(self):
+        release = threading.Event()
+        def blocking_sample(**kwargs):
+            release.wait(2)
+            return sample()
+        self.m.collector = blocking_sample
+        self.m.collect()
+        try:
+            with self.assertRaisesRegex(ValueError, '当前检查'):
+                self.m.delete_session(self.m.session_id)
+        finally:
+            release.set()
+
+    def test_other_process_cannot_delete_record_during_single_check(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def collect(**opts):
+            entered.set()
+            release.wait(10)
+            return sample(**opts)
+
+        self.m.collector = collect
+        self.m.note('检查之前')
+        sid = self.m.session_id
+        self.m.collect()
+        try:
+            self.assertTrue(entered.wait(2))
+            delete = """
+import sys
+from netlens.manager import Manager
+
+try:
+    Manager(sys.argv[1]).delete_session(sys.argv[2])
+except ValueError as exc:
+    print(str(exc))
+else:
+    sys.exit("unexpected deletion")
+"""
+            result = subprocess.run([sys.executable, '-B', '-c', delete, self.temp.name, sid],
+                                    capture_output=True, text=True, timeout=5, check=True)
+            self.assertIn('另一实例正在检查或持续观察', result.stdout)
+            self.assertTrue(self.m._path(sid).exists())
+        finally:
+            release.set()
+            self.m.worker.join(2)
+        other = Manager(self.temp.name, sample)
+        self.assertEqual(len(other.history(sid)['samples']), 1)
+        self.assertFalse(self.m._path(sid).with_suffix('.lock').exists())
+        other.delete_session(sid)
+        self.assertFalse(self.m._path(sid).exists())
+
+    def test_observation_lock_survives_idle_period_and_final_sample_after_stop(self):
+        first_done = threading.Event()
+        final_entered, release_final = threading.Event(), threading.Event()
+
+        def collect(**opts):
+            if first_done.is_set():
+                final_entered.set()
+                release_final.wait(5)
+            first_done.set()
+            return sample(**opts)
+
+        self.m.collector = collect
+        other = Manager(self.temp.name, sample)
+        self.m.start()
+        sid = self.m.session_id
+        try:
+            self.assertTrue(first_done.wait(2))
+            self.m.worker.join(2)
+            self.assertFalse(self.m.busy)
+            with self.assertRaisesRegex(ValueError, '另一实例'):
+                other.delete_session(sid)
+            self.m.sample_now()
+            self.assertTrue(final_entered.wait(2))
+            self.m.stop()
+            self.assertFalse(self.m.monitoring)
+            with self.assertRaisesRegex(ValueError, '另一实例'):
+                other.delete_session(sid)
+        finally:
+            release_final.set()
+            self.m.close()
+        self.assertEqual(len(other.history(sid)['samples']), 2)
+        self.assertFalse(self.m._path(sid).with_suffix('.lock').exists())
+        other.delete_session(sid)
+        self.assertFalse(self.m._path(sid).exists())
+
+    def test_cross_instance_delete_switches_session_and_blocks_stale_preview_export(self):
+        self.m.collect({'targets': ['https://example.test/']})
+        self.m.worker.join(2)
+        old_sid = self.m.session_id
+        preview = self.m.prepare_share(old_sid)
+        other = Manager(self.temp.name, sample)
+        other.delete_session(old_sid)
+        with self.assertRaisesRegex(ValueError, '已被删除'):
+            self.m.export(old_sid, 'zip', review_id=preview['review_id'], reviewed=True)
+        self.m.collect({'targets': ['https://example.test/']})
+        self.m.worker.join(2)
+        self.assertNotEqual(self.m.session_id, old_sid)
+        self.assertFalse(self.m._path(old_sid).exists())
+        self.assertEqual(len(self.m.state()['samples']), 1)
 
 
 class RedactionTest(unittest.TestCase):

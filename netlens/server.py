@@ -107,11 +107,20 @@ def make_server(manager, port=0):
                 if route == '/api/share-preview':
                     return self.send(200, manager.prepare_share(data.get('session'), data.get('options')))
                 if route == '/api/collect':
-                    manager.collect(data)
+                    save_prefs = data.pop('save_prefs', True)
+                    manager.collect(data, save_prefs=save_prefs)
                 elif route == '/api/start':
                     manager.start(data)
                 elif route == '/api/stop':
                     manager.stop()
+                elif route == '/api/manual-proxy':
+                    manager.set_manual_proxy(data)
+                elif route == '/api/prefs':
+                    manager.set_prefs(data)
+                elif route == '/api/sample-now':
+                    manager.sample_now()
+                elif route == '/api/delete-session':
+                    manager.delete_session(data.get('session_id', data.get('session')))
                 elif route == '/api/note':
                     manager.note(data.get('text',''))
                 elif route == '/api/open-folder':
@@ -125,7 +134,7 @@ def make_server(manager, port=0):
                 else:
                     return self.send(404, {'error':'操作不存在'})
                 self.send(200, {'ok':True})
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, FileNotFoundError) as exc:
                 self.send(400, {'error':str(exc)})
             except Exception as exc:
                 self.send(500, {'error':f'操作未完成：{exc}'})

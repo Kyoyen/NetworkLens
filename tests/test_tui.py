@@ -282,6 +282,47 @@ class TUITest(unittest.TestCase):
         self.ui.action("v", {})
         self.assertIn("已结束的短连接可能未返回", self.text(dict(samples=[sample])))
 
+    def test_overview_g_saves_manual_proxy_and_displays_source(self):
+        self.assertIn("按 G 手动补充", self.text({}))
+        self.ui.prompt = Mock(side_effect=["Stash", "pac", "东京", "DOMAIN,example.test"])
+        self.ui.action("G", {})
+        manual = dict(software="Stash", mode="pac", node="东京", rule="DOMAIN,example.test")
+        self.manager.set_manual_proxy.assert_called_once_with(manual)
+        text = self.text(dict(manual_proxy=manual))
+        for value in ("手动补充", *manual.values()):
+            self.assertIn(value, text)
+        self.assertIn("已保存", self.ui.notice)
+
+    def test_manual_proxy_cancel_and_credential_error_are_safe(self):
+        self.ui.prompt = Mock(side_effect=["Stash", None])
+        self.ui.action("g", {})
+        self.manager.set_manual_proxy.assert_not_called()
+        self.manager.set_manual_proxy.side_effect = ValueError("请移除凭据、密钥或订阅链接。")
+        self.ui.prompt.side_effect = ["Stash", "rule", "vmess://private", ""]
+        self.ui.action("g", {})
+        self.assertIn("请移除凭据", self.ui.notice)
+        self.assertNotIn("vmess", self.ui.notice)
+
+    def test_history_uses_its_own_manual_proxy_and_settings_load_at_startup(self):
+        prefs = dict(targets=["https://example.test/"], extra_proxy="http://127.0.0.1:7890",
+                     interval=45, duration=120, include_logs=True)
+        self.manager.state.return_value = dict(prefs=prefs)
+        ui = TerminalUI(self.screen, self.manager)
+        self.assertEqual(ui.options, prefs)
+        ui.action("c", {})
+        self.manager.collect.assert_called_once_with(prefs)
+        ui.history_id = "old"
+        ui.history_data = dict(manual_proxy=dict(software="Shadowrocket"))
+        viewed = ui.display_state(dict(manual_proxy=dict(software="Stash")))
+        self.assertEqual(viewed["manual_proxy"], dict(software="Shadowrocket"))
+        ui.action("g", {})
+        self.manager.set_manual_proxy.assert_not_called()
+        self.assertIn("返回实时", ui.notice)
+        ui.action("8", {})
+        ui.action("v", {})
+        ui.action("g", {})
+        self.assertEqual(ui.proxy_view, "groups")
+
     @patch("netlens.tui.subprocess.run")
     def test_share_options_invalidate_review_until_regenerated(self, execute):
         state = dict(samples=[snapshot()], session_id="live")

@@ -6,7 +6,7 @@ import math
 import re
 import zipfile
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from datetime import datetime
 from pathlib import Path
 
@@ -61,18 +61,52 @@ class Redactor:
 
 
 _SECRET_KEY = re.compile(r'(?i)(?:password|passwd|token|secret|authorization|proxy-authorization|cookie|set-cookie|api[_-]?key|access_token|refresh_token|client_secret|private[_-]?key)')
-_DOMAIN = re.compile(r'(?<![\w@])(?:[A-Za-z0-9_\-]+\.)+(?:[A-Za-z][A-Za-z0-9\-]{1,62})(?![\w\-])')
-_URL = re.compile(r'(?i)(?:https?|socks5h?|ftp|ss|ssr|vmess|vless|trojan)://[^\s\"\'<>，；。]+')
+_DOMAIN = re.compile(r'(?<![A-Za-z0-9_@-])(?:[A-Za-z0-9_-]+\.)+(?:[A-Za-z][A-Za-z0-9-]{1,62})(?![A-Za-z0-9_-])')
+_URL = re.compile(r'(?i)(?:https?|socks5h?|ftp|ss|ssr|vmess|vless|trojan|hysteria2?|hysteriav2|hy2|tuic)://[^\s\"\'<>，；。]+')
 _STATUS = {'ok', 'warn', 'error', 'unknown', 'info'}
 _NOTE_TITLES = {'人工标记', '故障备注', '备注'}
 _EVENT_TITLES = {'开始观察', '观察已停止', '观察已结束', '状态变化', '检查失败', '检查完成', '观察完成'}
 _FINGERPRINT_FIELDS = {'系统代理', 'IPv4 默认路由', 'IPv6 默认路由', 'DNS 解析器', '目标系统解析', '系统 VPN 服务', '隧道接口', '接口连接状态', '可见代理进程', 'TCP 监听地址', '本进程代理变量', '探测状态'}
 _FACT_FIELDS = {'system_proxy', 'default_route', 'tunnel', 'dns', 'vpn_services', 'ipv6', 'environment', 'proxy_apps', 'listeners', 'proxy_test'}
 _SYSTEM_FIELDS = {'macos_version', 'os_version', 'version', 'architecture', 'machine', 'platform', 'release'}
-_SHARE_FLAGS = ('include_domains', 'include_notes', 'include_raw', 'include_connections')
+_SHARE_FLAGS = ('include_domains', 'include_notes', 'include_raw', 'include_connections', 'include_proxy_details')
 _PROXY_APPS = {'Stash', 'Clash Verge Rev', 'Shadowrocket'}
+_PROXY_APP_NAMES = {name.casefold() for name in _PROXY_APPS}
 _PROXY_MODES = {'rule': '规则模式', 'global': '全局模式', 'direct': '直连模式'}
+MANUAL_PROXY_FIELDS = {'software': 64, 'mode': 16, 'node': 120, 'rule': 240}
+_MANUAL_MODES = {'', 'rule', 'global', 'direct', 'pac', 'unknown'}
+_TOKEN = re.compile(r'\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b')
+_CREDENTIAL = re.compile(
+    r'(?i)(?:\b(?:vmess|vless|ss|ssr|trojan|hysteria2?|hysteriav2|hy2|tuic|socks)://'
+    r'|(?:https?|socks5h?|ftp)://[^\s/]+@'
+    r'|https?://[^\s?#]+(?:/|[.])(?:sub|subscribe|subscription)(?=[/?#.\s]|$)'
+    r'|(?:^|[^a-z0-9])(?:token|secret|passw(?:or)?d|api[_-]?key|auth(?:orization)?|set-cookie|cookie|subscription[_-]?(?:url|link))["\x27]?\s*[:=]'
+    r'|\bBearer\s+|-----BEGIN [^-]*PRIVATE KEY-----)')
+_OPAQUE_CREDENTIAL = re.compile(
+    r'(?i)(?:\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b'
+    r'|\b[A-Za-z0-9_+-]{32,}={0,2})')
 _RULE_TYPES = {'Domain', 'DomainSuffix', 'DomainKeyword', 'GeoIP', 'IPCIDR', 'IPCIDR6', 'SrcIPCIDR', 'SrcPort', 'DstPort', 'ProcessName', 'ProcessPath', 'RuleSet', 'Match', 'Final', 'Network', 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'GEOIP', 'IP-CIDR', 'IP-CIDR6', 'RULE-SET', 'MATCH', 'FINAL'}
+
+
+def reject_credentials(value, *, url=False):
+    if any(_CREDENTIAL.search(text) or _TOKEN.search(text) or (not url and _OPAQUE_CREDENTIAL.search(text))
+           for text in (value, unquote(value))):
+        raise ValueError('请移除凭据、密钥或订阅链接，只填写必要的文字。')
+
+
+def validate_manual_proxy(data):
+    if not isinstance(data, dict) or set(data) - MANUAL_PROXY_FIELDS.keys():
+        raise ValueError('手动代理信息只接受软件名、模式、节点和命中规则。')
+    result = {}
+    for field, limit in MANUAL_PROXY_FIELDS.items():
+        value = data.get(field, '')
+        if not isinstance(value, str) or len(value) > limit or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError(f'手动代理信息的 {field} 字段需为不超过 {limit} 字的单行文字。')
+        reject_credentials(value)
+        result[field] = value.strip()
+    if result['mode'] not in _MANUAL_MODES:
+        raise ValueError('代理模式请选择 rule、global、direct、pac、unknown，或留空。')
+    return result
 
 
 def validate_share_options(options=None):
@@ -110,11 +144,12 @@ class ShareRedactor(Redactor):
         if s.startswith('dns_lookup_'):
             return 'dns_lookup_' + self.text(s[len('dns_lookup_'):])
         for name in sorted(self.names, key=len, reverse=True):
-            s = s.replace(name, self.names[name])
+            if name.casefold() not in _PROXY_APP_NAMES:
+                s = s.replace(name, self.names[name])
         # Remove common standalone credentials as well as key/value forms.
         s = re.sub(r'-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----', '[私钥已移除]', s)
         s = re.sub(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+', 'Bearer [凭据已移除]', s)
-        s = re.sub(r'\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b', '[凭据已移除]', s)
+        s = _TOKEN.sub('[凭据已移除]', s)
         s = re.sub(r'(?im)((?:HostName|ComputerName|LocalHostName|SSID|BSSID)\s*[:=]\s*)[^\r\n]+', r'\1[设备或网络名称已移除]', s)
         s = re.sub(r'(?i)((?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|access_token|refresh_token|token|api[_-]?key|client_secret|secret)[\"\']?\s*[:=]\s*)[^\r\n]+', r'\1[已移除]', s)
         saved = []
@@ -275,7 +310,7 @@ def _share_runtime(runtime, redactor, include_connections):
     result = {'captured_at': _timestamp(runtime.get('captured_at')), 'clients': [],
               'limitations': redactor.clean(runtime.get('limitations', []))}
     for client in runtime.get('clients', []):
-        shared = {k: redactor.clean(client[k]) for k in ('app', 'status', 'source', 'reason', 'manual_steps', 'errors', 'connections_truncated') if k in client}
+        shared = {k: redactor.clean(client[k]) for k in ('app', 'running', 'status', 'source', 'reason', 'manual_steps', 'errors', 'connections_truncated') if k in client}
         if client.get('app') in _PROXY_APPS:
             shared['app'] = client['app']
         if _number(client.get('connection_count')) is not None:
@@ -312,6 +347,9 @@ def _runtime_description(runtime, concise=False):
     for client in runtime.get('clients', []):
         mode = client.get('mode', 'unknown')
         label = str(client.get('app', '代理软件'))
+        if client.get('status') == 'not_running':
+            parts.append(label + '：未运行（仅发现本机配置）')
+            continue
         if mode in _PROXY_MODES:
             text = label + '：' + _PROXY_MODES[mode] + '（mode=' + mode + '）'
             groups = client.get('groups', [])
@@ -333,6 +371,12 @@ def _runtime_description(runtime, concise=False):
                 text += '；' + reason
         parts.append(text)
     return '代理软件检查（' + str(runtime.get('captured_at', '时间未取得')) + '）：' + '。'.join(parts) + '。可见连接只代表采集瞬间，不能代表所有流量或出问题的 App。'
+
+
+def _manual_description(manual):
+    labels = {'software': '软件', 'mode': '模式', 'node': '节点', 'rule': '命中规则'}
+    return '代理信息（手动补充）：' + '；'.join(
+        label + ' ' + manual[key] for key, label in labels.items() if manual.get(key)) + '。'
 
 
 def _prepare_share(data, options=None):
@@ -380,7 +424,14 @@ def _prepare_share(data, options=None):
         for fact in sample.get('facts', []):
             key = str(fact.get('id', ''))
             if key in _FACT_FIELDS or key.startswith('dns_lookup_'):
-                facts.append({k: fact[k] for k in ('id', 'label', 'value', 'level', 'explanation') if k in fact})
+                entry = {k: fact[k] for k in ('id', 'label', 'value', 'level', 'explanation') if k in fact}
+                if key == 'vpn_services' and isinstance(entry.get('value'), str):
+                    parts = []
+                    for part in entry['value'].split('；'):
+                        name, sep, status = part.partition(' · ')
+                        parts.append(redactor.names.get(name, name) + sep + status if sep else part)
+                    entry['value'] = '；'.join(parts)
+                facts.append(entry)
             else:
                 unknown_fields += 1
         shared['facts'] = facts
@@ -393,6 +444,9 @@ def _prepare_share(data, options=None):
             p['label'] = '通过本机代理' if probe['route'] == 'explicit_proxy' else '未额外指定代理'
             shared['probes'].append(p)
         shared['fingerprint'] = {k: v for k, v in sample.get('fingerprint', {}).items() if k in _FINGERPRINT_FIELDS}
+        for service in shared['fingerprint'].get('系统 VPN 服务', []):
+            if isinstance(service, dict) and isinstance(service.get('name'), str):
+                service['name'] = redactor.names.get(service['name'], service['name'])
         shared['evidence'] = []
         for item in sample.get('evidence', []):
             allowed = {'id', 'label', 'status', 'returncode', 'duration_ms'}
@@ -447,12 +501,32 @@ def _prepare_share(data, options=None):
         warnings.append('自由文字可能仍含姓名、公司项目、设备名称或不常见凭据；自动清理不能识别全部私人信息，请逐项核对。')
     if unknown_fields:
         removed.append(str(unknown_fields) + ' 项无法确认含义的旧配置字段未分享。')
+    manual = validate_manual_proxy(data['manual_proxy']) if data.get('manual_proxy') else {}
+    if any(manual.values()):
+        hide_node = manual['node'] and not (options['include_connections'] or options['include_proxy_details'])
+        if hide_node:
+            node_alias = redactor.alias(manual['node'], '节点')
+            manual['rule'] = manual['rule'].replace(manual['node'], node_alias)
+            manual['node'] = node_alias
+        shared_manual = {key: redactor.text(value) for key, value in manual.items()}
+        shared_manual['source'] = '手动补充'
+        included.append('手动补充的代理信息')
+        if manual['node']:
+            if hide_node:
+                removed.append('手动补充的节点名称已替换为代号')
+            else:
+                included.append('保留手动补充的节点名称（其余脱敏规则仍适用）')
+        warnings.append('手动补充由用户填写，请核对软件名、节点和规则是否适合分享。')
+    else:
+        shared_manual = {}
     scope = {'started': samples[0]['timestamp'] if samples else '', 'ended': samples[-1]['timestamp'] if samples else '', 'sample_count': len(samples)}
     privacy = {'included': included, 'removed': removed, 'warnings': warnings,
                'options': {k: options[k] for k in _SHARE_FLAGS},
                'counts': {'raw_items': raw_count, 'notes': note_count, 'event_details_removed': event_details_removed, 'connections': connection_count}}
     clean = {'schema_version': 2, 'samples': cleaned_samples, 'events': events,
              'sharing': privacy, 'scope': scope, 'warnings': ['旧记录中的未完成行可能未被读取。'] if data.get('warnings') else []}
+    if shared_manual:
+        clean['manual_proxy'] = shared_manual
     if isinstance(data.get('system'), dict):
         clean['system'] = redactor.clean({k: v for k, v in data['system'].items() if k in _SYSTEM_FIELDS})
     search = _search_text(samples)
@@ -482,6 +556,8 @@ def _prepare_share(data, options=None):
         question += _runtime_description(latest.get('proxy_runtime'), concise=True)
     else:
         question = '这段记录尚无完成的网络检查，请先运行一次检查，再生成用于搜索或求助的资料。'
+    if shared_manual:
+        question += _manual_description(shared_manual)
     context = redactor.text(options['context'])
     question += ('我实际遇到的现象：' + context + '。') if context else '需要补充：出问题的 App、失败的操作、发生时间，以及是否改过网络设置。'
     question += '请解释这些结果对应的可能原因，给出可以逐步操作、判断结果和恢复设置的排查方法。'
@@ -493,6 +569,8 @@ def _prepare_share(data, options=None):
     preview = {'search_text': search, 'question_text': question, 'agent_prompt': agent,
                'preview_text': md + '\n\n--- 交给Agent.md ---\n' + agent + '\n\n--- evidence.json（完整分享数据）---\n' + json.dumps(clean, ensure_ascii=False, indent=2),
                'privacy': privacy, 'scope': scope}
+    if shared_manual:
+        preview['manual_proxy'] = shared_manual
     return clean, preview, md
 
 
@@ -512,7 +590,7 @@ def _agent_prompt(question, scope, privacy):
         'evidence.json 的 schema_version=2。samples 为按时间保存的检查；timestamp 是带时区的本机时间；probes 含 target、route、http_code、returncode、latency_ms；route=no_explicit_proxy 表示未给 curl 单独指定代理，explicit_proxy 表示额外通过本机代理对照。'
         'probes 的 dns_ms/connect_ms/tls_ms/ttfb_ms 是从请求开始累计到相应阶段的毫秒时点，不能相加；ttfb_ms 是首次响应字节时点，remote_ip 是地址代号。字段缺失表示未取得。'
         'facts 为配置摘要，fingerprint 为可跨轮比较的配置；evidence 为命令执行状态，可选附命令和原始输出。status/level 的 ok 表示对应检查完成，warn 需结合结果核对，error 表示检查失败，unknown 表示证据未取得，info 是中性提示。'
-        'proxy_runtime.captured_at 是代理接口采集时间；clients.status=partial 表示部分接口失败，errors 列出失败部分，unsupported 表示没有可用读取方式；mode 是模式，groups 是策略组选择。'
+        'proxy_runtime.captured_at 是代理接口采集时间；clients.status=partial 表示部分接口失败，errors 列出失败部分，unsupported 表示没有可用读取方式，not_running 表示仅发现本机配置。mode 是模式，groups 是策略组选择。manual_proxy 是用户手动补充的会话信息。'
         'connection_summary.observed_count 是本次保留的可见连接数量，rule_types 是这些连接的规则类型计数；available=false 表示连接信息未取得，不能按零连接解释。'
         'connections_truncated=true 表示列表截断，connection_count 是接口当时返回总数。connections_included=false 表示用户未分享明细；仅显式勾选后有 connections（目标、命中规则、chains、开始时间）。'
         '这些连接可能来自其他 App，可能早于本次检查开始，不能自动和 probes 建立因果关系；缺少连接明细时不能推断 App 未联网。策略组、节点及 chains 共享同一代号；DIRECT/REJECT 等标准动作保留原词。'
@@ -537,6 +615,8 @@ def markdown(data):
              '分享内容按本次选择生成，完整范围见下方说明；原始记录仍留在本机。', '']
     if data.get('sharing'):
         lines += ['## 本次分享内容', '', *['- 已包含：' + item for item in data['sharing']['included']], *['- 已隐藏或排除：' + item for item in data['sharing']['removed']], *['- 分享前核对：' + item for item in data['sharing']['warnings']], '', '## 可复制的搜索关键词', '', data.get('search_text', ''), '', '## 可复制的问题描述', '', data.get('question_text', ''), '']
+    if data.get('manual_proxy'):
+        lines += ['## 手动补充的代理信息', '', _manual_description(data['manual_proxy']), '']
     if not samples:
         lines += ['没有完成的采样；请先运行一次检查。']
         return '\n'.join(lines)
@@ -607,7 +687,9 @@ def html_report(data, md):
         content.append('<section><h2>可复制的搜索关键词</h2><pre>' + esc(data.get('search_text', '')) + '</pre><h2>可复制的问题描述</h2><p>' + esc(data.get('question_text', '')) + '</p></section>')
     if not last:
         content.append('<p>没有完成的采样。</p>')
-    else:
+    if data.get('manual_proxy'):
+        content.append('<section><h2>手动补充的代理信息</h2><p>' + esc(_manual_description(data['manual_proxy'])) + '</p></section>')
+    if last:
         content.append('<section><h2>'+esc(last['summary']['title'])+'</h2><p>'+esc(last['summary'].get('detail',''))+'</p><p>'+esc(samples[0]['timestamp'])+' 至 '+esc(last['timestamp'])+' · '+str(len(samples))+' 次检查</p></section>')
         content.append('<section><h2>求助时请补充</h2><p>出现问题的应用、具体操作、报错时间，以及最近修改过的设置。请求协助者根据下列证据给出逐步验证方法、预期结果和恢复方法。</p></section>')
         if last.get('proxy_runtime'):

@@ -1,15 +1,20 @@
 import copy
+import fcntl
 import json
 import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
-from .report import export_report
+from .report import export_report, reject_credentials, validate_manual_proxy
+
+
+DEFAULT_PREFS = dict(targets=None, extra_proxy='', include_logs=False, interval=30, duration=600)
 
 
 def now():
@@ -97,8 +102,9 @@ class Manager:
         self.lock = threading.RLock()
         self.busy = False
         self.monitoring = False
-        self.interval = 30
-        self.duration = 600
+        self.prefs = self._load_prefs()
+        self.interval = self.prefs['interval']
+        self.duration = self.prefs['duration']
         self.deadline = 0
         self.error = ''
         self.samples = []
@@ -107,6 +113,8 @@ class Manager:
         self.stop_event = threading.Event()
         self.worker = None
         self.monitor_thread = None
+        self._monitor_options = None
+        self._session_lock_fd = None
         self._session_meta = {}
         self._share_reviews = {}
         self._new_session()
@@ -114,13 +122,46 @@ class Manager:
     def _new_session(self):
         self.session_id = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
         self.samples, self.events = [], []
+        self.manual_proxy = {}
         self.started = now()
 
     def _path(self, session=None):
-        session = session or self.session_id
-        if not re.fullmatch(r'\d{8}-\d{6}-[a-f0-9]{8}', session):
+        session = self.session_id if session is None else session
+        if not isinstance(session, str) or not re.fullmatch(r'[0-9]{8}-[0-9]{6}-[a-f0-9]{8}', session):
             raise ValueError('无效的记录编号')
         return self.directory / 'sessions' / (session + '.jsonl')
+
+    @staticmethod
+    def _acquire_session_lock(path):
+        while True:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # A previous holder may have unlinked this file before we locked it.
+                if os.path.samestat(os.fstat(fd), path.stat()):
+                    return fd
+            except BlockingIOError as exc:
+                os.close(fd)
+                raise ValueError('另一实例正在检查或持续观察，请等待写入结束后再操作此记录。') from exc
+            except FileNotFoundError:
+                pass
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)
+
+    @staticmethod
+    def _release_session_lock(path, fd):
+        try:
+            # Finish all record writes before removing the lock, while still holding it.
+            path.unlink(missing_ok=True)
+        finally:
+            os.close(fd)
+
+    def _release_session_lock_if_idle(self):
+        if not self.busy and not self.monitoring and self._session_lock_fd is not None:
+            fd, self._session_lock_fd = self._session_lock_fd, None
+            self._release_session_lock(self._path().with_suffix('.lock'), fd)
 
     def _append(self, kind, data):
         path = self._path()
@@ -142,32 +183,113 @@ class Manager:
         with self.lock:
             self._event('人工标记', text)
 
+    def set_manual_proxy(self, data):
+        manual = validate_manual_proxy(data)
+        with self.lock:
+            self._append('manual_proxy', {'timestamp': now(), 'manual_proxy': manual})
+            self.manual_proxy = manual if any(manual.values()) else {}
+            self._invalidate_share_reviews(self.session_id)
+
+    def _invalidate_share_reviews(self, session_id):
+        self._share_reviews = {key: review for key, review in self._share_reviews.items()
+                               if review['data']['session_id'] != session_id}
+
     @staticmethod
     def options(options):
         from .collector import validate_target, validate_proxy
         opts = dict(options or {})
-        targets = opts.get('targets') or None
+        targets = opts.get('targets')
+        if targets == []:
+            targets = None
         if targets is not None:
             if not isinstance(targets, list) or not 1 <= len(targets) <= 3:
                 raise ValueError('请填写 1–3 个目标网址')
             targets = [validate_target(t) for t in targets]
-        proxy = opts.get('extra_proxy', '') or ''
-        if proxy:
-            proxy = validate_proxy(proxy)
-        return dict(targets=targets, extra_proxy=proxy, include_logs=bool(opts.get('include_logs', False)))
+            for target in targets:
+                reject_credentials(target, url=True)
+        proxy = opts.get('extra_proxy', '')
+        logs = opts.get('include_logs', False)
+        if not isinstance(proxy, str) or type(logs) is not bool:
+            raise ValueError('代理地址需为文字，日志选项需为布尔值。')
+        return dict(targets=targets, extra_proxy=validate_proxy(proxy), include_logs=logs)
 
-    def collect(self, options=None):
-        opts = self.options(options)
+    @classmethod
+    def _validated_prefs(cls, options, baseline):
+        if options is not None and (not isinstance(options, dict) or options.keys() - DEFAULT_PREFS.keys()):
+            raise ValueError('检查设置包含无效字段。')
+        prefs = {**baseline, **(options or {})}
+        result = cls.options(prefs)
+        for key, minimum, maximum in (('interval', 15, 300), ('duration', 60, 3600)):
+            value = prefs[key]
+            if isinstance(value, str) and re.fullmatch(r'[0-9]{1,4}', value.strip()):
+                value = int(value)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError('采样间隔需为 15–300 秒，观察时长需为 60–3600 秒。')
+            result[key] = value
+        return result
+
+    def _load_prefs(self):
+        try:
+            saved = json.loads((self.directory / 'prefs.json').read_text(encoding='utf-8'))
+            return self._validated_prefs(saved, DEFAULT_PREFS)
+        except (OSError, ValueError):
+            return DEFAULT_PREFS.copy()
+
+    def _save_prefs(self, prefs):
+        path = self.directory / 'prefs.json'
+        try:
+            if not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o777 == 0o600:
+                saved = json.loads(path.read_text(encoding='utf-8'))
+                if saved == prefs and self._validated_prefs(saved, DEFAULT_PREFS) == prefs:
+                    self.prefs = prefs
+                    return
+        except (OSError, ValueError):
+            pass
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.directory, prefix='.prefs-', delete=False) as f:
+                temporary = Path(f.name)
+                json.dump(prefs, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        self.prefs = prefs
+
+    def set_prefs(self, options):
+        with self.lock:
+            self._save_prefs(self._validated_prefs(options, self.prefs))
+
+    def collect(self, options=None, *, save_prefs=True):
         with self.lock:
             if self.busy or self.monitoring:
                 raise ValueError('当前检查或持续观察尚未结束，请等待或停止观察')
-            self._launch(opts)
+            if type(save_prefs) is not bool:
+                raise ValueError('是否保存检查设置需为布尔值。')
+            prefs = self._validated_prefs(options, self.prefs)
+            if save_prefs:
+                self._save_prefs(prefs)
+            self._launch(prefs)
 
     def _launch(self, opts):
+        collector_opts = {key: opts[key] for key in ('targets', 'extra_proxy', 'include_logs')}
+        self.worker = threading.Thread(target=self._collect, args=(copy.deepcopy(collector_opts),), daemon=True)
+        if self._session_lock_fd is None:
+            self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
+            if (self.samples or self.events) and not self._path().exists():
+                self._release_session_lock_if_idle()
+                self._new_session()
+                self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
         self.busy = True
         self.error = ''
-        self.worker = threading.Thread(target=self._collect, args=(copy.deepcopy(opts),), daemon=True)
-        self.worker.start()
+        try:
+            self.worker.start()
+        except BaseException:
+            self.busy = False
+            self._release_session_lock_if_idle()
+            raise
 
     def _collect(self, opts):
         try:
@@ -191,32 +313,38 @@ class Manager:
         finally:
             with self.lock:
                 self.busy = False
+                self._release_session_lock_if_idle()
 
     def start(self, options=None):
-        options = options or {}
-        opts = self.options(options)
-        interval, duration = int(options.get('interval', 30)), int(options.get('duration', 600))
-        if not 15 <= interval <= 300 or not 60 <= duration <= 3600:
-            raise ValueError('采样间隔需为 15–300 秒，观察时长需为 60–3600 秒')
         with self.lock:
             if self.busy or self.monitoring:
                 raise ValueError('已有检查在运行')
+            prefs = self._validated_prefs(options, self.prefs)
+            interval, duration = prefs['interval'], prefs['duration']
+            self._save_prefs(prefs)
             self._new_session()
             self.interval, self.duration = interval, duration
             self.deadline = time.monotonic() + duration
             self.stop_event = threading.Event()
             event = self.stop_event
-            self._event('开始观察', f'目标间隔 {interval} 秒，最长 {duration} 秒；采集超过间隔时顺延，不重叠运行。')
-            self.monitoring = True
-            self.monitor_thread = threading.Thread(target=self._monitor, args=(opts,event), daemon=True)
-            self.monitor_thread.start()
+            self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
+            try:
+                self._event('开始观察', f'目标间隔 {interval} 秒，最长 {duration} 秒；采集超过间隔时顺延，不重叠运行。')
+                self._monitor_options = prefs
+                self.monitoring = True
+                self.monitor_thread = threading.Thread(target=self._monitor, args=(prefs,event), daemon=True)
+                self.monitor_thread.start()
+            except BaseException:
+                self.monitoring = False
+                self._release_session_lock_if_idle()
+                raise
 
     def _monitor(self, opts, event):
         next_run = time.monotonic()
         try:
             while not event.is_set() and time.monotonic() < self.deadline:
                 with self.lock:
-                    if not self.busy and time.monotonic() >= next_run:
+                    if not event.is_set() and not self.busy and next_run <= time.monotonic() < self.deadline:
                         self._launch(opts)
                         next_run = time.monotonic() + self.interval
                 event.wait(0.25)
@@ -229,19 +357,34 @@ class Manager:
                         self._event('观察已停止', '已停止安排新采样；已开始的检查将在命令时限内完成。' if self.busy else '记录已保存在本机。')
                     except OSError as exc:
                         self.error = f'停止事件保存失败：{exc}'
+                    finally:
+                        self._release_session_lock_if_idle()
 
     def stop(self):
-        self.stop_event.set()
-        thread = self.monitor_thread
+        with self.lock:
+            self.stop_event.set()
+            thread = self.monitor_thread
         if thread and thread is not threading.current_thread():
             thread.join(timeout=2)
+
+    def sample_now(self):
+        with self.lock:
+            if not self.monitoring or self.stop_event.is_set() or time.monotonic() >= self.deadline:
+                raise ValueError('请先开始持续观察。')
+            if self.busy:
+                raise ValueError('当前正在采集，请等待完成后再补采。')
+            self._launch(self._monitor_options)
 
     def history(self, session=None):
         with self.lock:
             if session is None or session == self.session_id:
-                return present_history(dict(session_id=self.session_id, samples=self.samples, events=self.events))
+                return present_history(dict(session_id=self.session_id, samples=self.samples, events=self.events,
+                                            manual_proxy=self.manual_proxy))
+            return self._read_history(session)
+
+    def _read_history(self, session):
         path = self._path(session)
-        result = dict(session_id=session, samples=[], events=[], warnings=[])
+        result = dict(session_id=session, samples=[], events=[], warnings=[], manual_proxy={})
         with path.open(encoding='utf-8') as f:
             for line in f:
                 try:
@@ -250,11 +393,37 @@ class Manager:
                         result['samples'].append(row['data'])
                     elif row['kind'] == 'event':
                         result['events'].append(row['data'])
-                except (ValueError, KeyError):
+                    elif row['kind'] == 'manual_proxy':
+                        manual = validate_manual_proxy(row['data']['manual_proxy'])
+                        result['manual_proxy'] = manual if any(manual.values()) else {}
+                except (ValueError, KeyError, TypeError):
                     result['warnings'].append('发现未完成的记录行，已跳过；可能曾异常退出。')
         return present_history(result)
 
+    def delete_session(self, session_id):
+        if not isinstance(session_id, str):
+            raise ValueError('无效的记录编号')
+        path = self._path(session_id)
+        with self.lock:
+            current = session_id == self.session_id
+            if current and (self.busy or self.monitoring):
+                raise ValueError('请等待当前检查结束或停止持续观察，再删除当前记录。')
+            lock_path = path.with_suffix('.lock')
+            fd = self._acquire_session_lock(lock_path)
+            try:
+                path.unlink(missing_ok=current)
+            finally:
+                self._release_session_lock(lock_path, fd)
+            self._session_meta.pop(session_id, None)
+            self._invalidate_share_reviews(session_id)
+            if current:
+                self._new_session()
+
     def sessions(self):
+        with self.lock:
+            return self._sessions()
+
+    def _sessions(self):
         result = []
         for p in sorted((self.directory / 'sessions').glob('*.jsonl'), reverse=True):
             stamp = p.stat().st_mtime_ns
@@ -311,18 +480,19 @@ class Manager:
             return copy.deepcopy(dict(busy=self.busy, monitoring=self.monitoring, interval=self.interval,
                 duration=self.duration, remaining=max(0, int(self.deadline-time.monotonic())) if self.monitoring else 0,
                 error=self.error, samples=[present_sample(s) for s in self.samples[-300:]], events=self.events[-1000:],
-                sessions=self.sessions(), session_id=self.session_id, data_dir=str(self.directory)))
+                sessions=self._sessions(), session_id=self.session_id, data_dir=str(self.directory),
+                manual_proxy=self.manual_proxy, prefs=self.prefs))
 
     def prepare_share(self, session_id=None, options=None):
         """Freeze the selected period so exported content matches the reviewed preview."""
         from .report import share_preview
-        snapshot = self.history(session_id)
-        if not snapshot.get('samples'):
-            raise ValueError('请先完成一次检查，再生成搜索或求助资料。')
-        choices = copy.deepcopy({} if options is None else options)
-        preview = share_preview(snapshot, choices)
         review_id = secrets.token_urlsafe(24)
         with self.lock:
+            snapshot = self.history(session_id)
+            if not snapshot.get('samples'):
+                raise ValueError('请先完成一次检查，再生成搜索或求助资料。')
+            choices = copy.deepcopy({} if options is None else options)
+            preview = share_preview(snapshot, choices)
             moment = time.monotonic()
             self._share_reviews = {key: value for key, value in self._share_reviews.items()
                                    if moment - value['created'] < 900}
@@ -341,6 +511,10 @@ class Manager:
                     raise ValueError('分享预览已过期，请重新生成并核对。')
                 if session_id and session_id != review['data'].get('session_id'):
                     raise ValueError('所选记录已改变，请重新生成分享预览。')
+                source_id = review['data'].get('session_id')
+                if source_id and not self._path(source_id).exists():
+                    self._share_reviews.pop(review_id, None)
+                    raise ValueError('所选记录已被删除，无法导出。')
                 snapshot, choices = copy.deepcopy(review['data']), copy.deepcopy(review['options'])
             return export_report(snapshot, self.directory / 'exports', fmt, choices)
         if options:

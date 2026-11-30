@@ -298,6 +298,88 @@ class ShareTests(unittest.TestCase):
         shared = json.loads(files['evidence.json'])['samples'][0]['proxy_runtime']['clients'][0]
         self.assertEqual(len(shared['groups']), 8)
 
+    def test_manual_proxy_is_redacted_consistently_across_preview_and_export(self):
+        data = runtime_fixture()
+        data['manual_proxy'] = dict(software='Clash Verge Rev', mode='pac', node='Private Node',
+                                    rule='匹配only-manual.example.com')
+        data['samples'][0]['fingerprint']['系统 VPN 服务'].append({'name': 'Clash Verge Rev', 'status': 'Connected'})
+        original = copy.deepcopy(data)
+        preview = share_preview(data)
+        manual = preview['manual_proxy']
+        self.assertEqual(manual['software'], 'Clash Verge Rev')
+        self.assertEqual(manual['mode'], 'pac')
+        self.assertEqual(manual['source'], '手动补充')
+        self.assertEqual(manual['node'], '[节点-1]')
+        self.assertRegex(manual['rule'], r'^匹配\[域名-\d+\]$')
+        files = self.archive(data)
+        self.assertEqual(json.loads(files['evidence.json'])['manual_proxy'], manual)
+        self.assertEqual(files['问题描述.txt'], preview['question_text'])
+        self.assertEqual(files['交给Agent.md'], preview['agent_prompt'])
+        for filename in ('问题描述.txt', '交给Agent.md', '求助报告.md', 'report.html'):
+            self.assertIn('手动补充', files[filename])
+            self.assertIn(manual['node'], files[filename])
+            self.assertIn(manual['rule'], files[filename])
+        self.assertNotIn('Private Node', preview['preview_text'])
+        self.assertNotIn('only-manual.example.com', preview['preview_text'])
+        self.assertEqual(data, original)
+
+    def test_manual_node_and_rule_domains_have_independent_opt_ins(self):
+        data = fixture()
+        data['manual_proxy'] = dict(software='Shadowrocket', node='Tokyo node', rule='DOMAIN,manual.example.com')
+        domain = share_preview(data, {'include_domains': True})['manual_proxy']
+        self.assertEqual(domain['rule'], 'DOMAIN,manual.example.com')
+        self.assertEqual(domain['node'], '[节点-1]')
+        for flag in ('include_proxy_details', 'include_connections'):
+            with self.subTest(flag=flag):
+                opted_in = share_preview(data, {flag: True})['manual_proxy']
+                self.assertEqual(opted_in['node'], 'Tokyo node')
+                self.assertNotIn('manual.example.com', opted_in['rule'])
+        with self.assertRaises(ValueError):
+            share_preview(data, {'include_proxy_details': 'true'})
+
+    def test_manual_rule_redacts_dot_prefixed_domains_and_reuses_the_node_alias(self):
+        host = 'only-manual.internal.example.com'
+        node = 'Tokyo private node'
+        data = fixture()
+        data['manual_proxy'] = dict(node=node, rule=f'DOMAIN-SUFFIX,+.{host},{node} → .{host},{node}')
+        preview = share_preview(data)
+        manual = preview['manual_proxy']
+        self.assertRegex(manual['rule'],
+                         r'^DOMAIN-SUFFIX,\+\.(\[域名-\d+\]),\[节点-1\] → \.\1,\[节点-1\]$')
+        self.assertEqual(manual['node'], '[节点-1]')
+        self.assertNotIn(host, preview['preview_text'])
+        self.assertNotIn(node, preview['preview_text'])
+        files = self.archive(data)
+        self.assertEqual(json.loads(files['evidence.json'])['manual_proxy'], manual)
+        for filename in ('evidence.json', '问题描述.txt', '交给Agent.md', '求助报告.md', 'report.html'):
+            with self.subTest(filename=filename):
+                self.assertNotIn(host, files[filename])
+                self.assertNotIn(node, files[filename])
+        with_domains = share_preview(data, {'include_domains': True})['manual_proxy']['rule']
+        self.assertEqual(with_domains, f'DOMAIN-SUFFIX,+.{host},[节点-1] → .{host},[节点-1]')
+        for flag in ('include_connections', 'include_proxy_details'):
+            with self.subTest(flag=flag):
+                opted_in = share_preview(data, {flag: True})['manual_proxy']
+                self.assertEqual(opted_in['node'], node)
+                self.assertEqual(opted_in['rule'].count(node), 2)
+                self.assertNotIn(host, opted_in['rule'])
+
+    def test_inactive_proxy_status_is_preserved_without_zero_connection_claim(self):
+        data = runtime_fixture()
+        data['samples'][0]['proxy_runtime']['clients'] = [dict(
+            app='Clash Verge Rev', status='not_running', running=False, reason='未运行（仅发现本机配置）')]
+        files = self.archive(data)
+        client, = json.loads(files['evidence.json'])['samples'][0]['proxy_runtime']['clients']
+        self.assertFalse(client['running'])
+        self.assertFalse(client['connection_summary']['available'])
+        self.assertIn('Clash Verge Rev：未运行（仅发现本机配置）', files['问题描述.txt'])
+        self.assertNotIn('0 条可见连接', files['问题描述.txt'])
+
+    def test_manual_proxy_rejects_cookie_headers(self):
+        from netlens.report import validate_manual_proxy
+        for bad in ('Cookie: session=abc', 'Set-Cookie: sid=xyz'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_manual_proxy({'software': 'Clash Verge Rev', 'mode': 'rule', 'node': bad, 'rule': ''})
 
 if __name__ == '__main__':
     unittest.main()

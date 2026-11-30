@@ -124,7 +124,7 @@ HELP = [
     ("搜索与求助", "按 7 查看自动整理的短搜索词和问题描述。按 S 复制搜索词，在有网的设备上粘贴到搜索引擎；按 P 复制问题描述，补上故障 App、实际操作和报错。默认文本隐藏域名、路径和设备标识。复制仅在按键后发生，不会联网发送。"),
     ("带到另一台设备求助", "按 E 先查看分享预览、内容范围和隐私说明；确认后按 Y 保存 ZIP，Esc 取消。解压后先用浏览器打开 report.html 检查内容，再传输 ZIP。交给其他 Agent 时请它先读「交给Agent.md」。默认包不含原始命令输出和人工备注；本机第 2 页的原文不要直接外发。"),
     ("检查范围与缺失信息", "可采集本机接口、路由、DNS、系统代理、可见 VPN 状态和所选网址的请求结果，并记录变化。按 8 查看受支持代理软件返回的模式、策略组当前选择和连接命中摘要。完整规则、节点服务器配置、App 内部请求、账号登录状态和数据包内容未采集；控制接口读取失败时会说明原因和手动查看方法。"),
-    ("代理选择与实际命中", "按 8 查看代理快照：G 显示捕获时的模式和策略组选择，V 显示实际连接记录；[ 和 ] 切换记录。某组当前选择了一个节点，并不能证明所有网站使用它；单条连接的规则和代理链才是该连接的命中依据。连接可能来自其他应用，已结束的短连接也可能不在快照中。页面含本机访问记录，请勿直接外发。"),
+    ("代理选择与实际命中", "在概览按 G 手动补充代理信息。按 8 查看代理快照：G 显示捕获时的模式和策略组选择，V 显示实际连接记录；[ 和 ] 切换记录。某组当前选择了一个节点，并不能证明所有网站使用它；单条连接的规则和代理链才是该连接的命中依据。连接可能来自其他应用，已结束的短连接也可能不在快照中。页面含本机访问记录，请勿直接外发。"),
     ("查看以前的记录", "按 H 打开历史记录，上下键选择、Enter 查看。历史模式显示这段记录的最后一次检查及已记录的变化；按 E 导出整段记录的全部检查。按 L 返回实时；按 C 也会返回实时并发起新检查。历史查看不会停止后台观察。"),
     ("网络接口", "Wi-Fi、以太网和 VPN 都会建立接口。en0 等通常是物理接口，utun 是虚拟隧道。接口存在或处于 active 状态，不等于已经能访问互联网。"),
     ("路由与 TUN", "路由告诉系统从哪里发出数据。默认路由经过 utun 时，关闭系统代理开关后，流量仍可能进入 VPN 或代理隧道。‘未指定代理’测试也不能绕过操作系统的隧道。"),
@@ -143,6 +143,13 @@ class TerminalUI:
         self.screen, self.manager = screen, manager
         self.page, self.offset, self.setting = 1, 0, 0
         self.options = dict(DEFAULT_OPTIONS, targets=list(DEFAULT_OPTIONS["targets"]))
+        try:
+            state = manager.state()
+        except (ValueError, OSError):
+            state = {}
+        if isinstance(state, dict):
+            self.options.update({key: state["prefs"][key] for key in DEFAULT_OPTIONS
+                                 if state.get("prefs", {}).get(key) is not None})
         self.notice = "按 C 做一次检查；按 3 查看说明。"
         self.running = True
         self.history_id: str | None = None
@@ -190,6 +197,13 @@ class TerminalUI:
         assessment = sample.get("assessment") or {}
         issues = assessment.get("issues") or []
         if self.page == 1:
+            clients = (sample.get("proxy_runtime") or {}).get("clients") or []
+            known = [client for client in clients if client.get("mode") and client.get("running") is not False]
+            manual = state.get("manual_proxy") or {}
+            if manual:
+                add("代理（手动补充）：" + " · ".join(manual[key] for key in ("software", "mode", "node", "rule") if manual.get(key)))
+            if not known and not self.history_id:
+                add("未取得代理运行状态，按 G 手动补充代理信息。")
             if not sample:
                 add("还没有采集结果", bold=True)
                 add("按 C 检查此刻的网络；按 M 连续观察十分钟。")
@@ -202,8 +216,6 @@ class TerminalUI:
                 summary = sample.get("summary") or {}
                 add(summary.get("title", "已完成采集"), summary.get("level", "unknown"), True)
                 add(summary.get("detail", ""))
-                clients = (sample.get("proxy_runtime") or {}).get("clients") or []
-                known = [client for client in clients if client.get("mode")]
                 if known:
                     names = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
                     short("代理：" + "；".join(f"{c.get('app', '')} · {names.get(c['mode'], c['mode'])} · {len(c.get('groups') or [])} 组选择" for c in known) + " · 按 8 核对实际命中")
@@ -354,7 +366,7 @@ class TerminalUI:
             if not clients:
                 add("未取得代理运行记录。请按 C 检查；旧记录可能没有这项数据。")
             modes = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
-            statuses = {"ok": "已读取", "partial": "部分读取", "unknown": "未取得", "unsupported": "尚未适配"}
+            statuses = {"ok": "已读取", "partial": "部分读取", "unknown": "未取得", "unsupported": "尚未适配", "not_running": "未运行"}
             for client in clients:
                 add()
                 add(f"{client.get('app', '代理软件')} · {statuses.get(client.get('status'), client.get('status') or '未取得')} · {modes.get(client.get('mode'), client.get('mode') or '模式未取得')}", bold=True)
@@ -679,7 +691,32 @@ class TerminalUI:
         if not self.history_id:
             return live_state
         return dict(live_state, samples=self.history_data.get("samples", []),
-                    events=self.history_data.get("events", []), session_id=self.history_id)
+                    events=self.history_data.get("events", []), session_id=self.history_id,
+                    manual_proxy=self.history_data.get("manual_proxy", {}))
+
+    def edit_manual_proxy(self, state: dict[str, Any]):
+        if self.history_id:
+            self.notice = "按 L 返回实时记录后，再补充当前会话的代理信息。"
+            return
+        current = state.get("manual_proxy") or {}
+        result = {}
+        for key, title in (
+            ("software", "代理软件名"),
+            ("mode", "代理模式（rule / global / direct / pac / unknown，或留空）"),
+            ("node", "节点名（勿填订阅链接或密钥）"),
+            ("rule", "命中规则（勿填订阅链接或密钥）"),
+        ):
+            value = self.prompt(title, current.get(key, ""))
+            if value is None:
+                return
+            result[key] = value
+        try:
+            self.manager.set_manual_proxy(result)
+        except ValueError as exc:
+            self.notice = str(exc)
+            return
+        self.share_preview = {}
+        self.notice = "手动代理信息已保存。" if any(value.strip() for value in result.values()) else "已清除手动代理信息。"
 
     def return_live(self):
         self.history_id, self.history_data = None, {}
@@ -721,6 +758,8 @@ class TerminalUI:
         elif key in ("g", "v") and self.page == 8:
             self.proxy_view = "groups" if key == "g" else "connections"
             self.offset = 0
+        elif key == "g" and self.page == 1:
+            self.edit_manual_proxy(state)
         elif key in ("[", "]") and self.page == 8:
             self.proxy_view = "connections"
             self.connection_index = max(0, self.connection_index + (-1 if key == "[" else 1))

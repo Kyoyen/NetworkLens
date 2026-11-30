@@ -1,6 +1,13 @@
+import os
+import plistlib
+import socket
+import tempfile
 import unittest
 import urllib.error
-from netlens.proxy_runtime import snapshot,loopback_endpoint,scalar
+from pathlib import Path
+from unittest.mock import Mock, patch
+from netlens.proxy_runtime import (collect_proxy_runtime, loopback_endpoint, scalar,
+                                   process_executable, snapshot, unix_endpoint, unix_request, verify_owner)
 
 class ProxyRuntimeTests(unittest.TestCase):
  def test_selective_snapshot(self):
@@ -31,3 +38,213 @@ class FormatTests(unittest.TestCase):
   r=snapshot('Stash','http://127.0.0.1:9090','',lambda *args: {'mode':'rule'})
   self.assertEqual(r['status'],'partial')
   self.assertEqual({e['part'] for e in r['errors']},{'proxies','connections'})
+
+
+class LocalControllerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.clash = self.home / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev'
+        self.clash.mkdir(parents=True)
+
+    def write_config(self, name, endpoint):
+        (self.clash / name).write_text(
+            f'external-controller: {endpoint}\nsecret: {name}-private\n', encoding='utf-8')
+
+    @patch('netlens.proxy_runtime.verify_owner')
+    @patch('netlens.proxy_runtime.snapshot', return_value={'running': True, 'status': 'ok'})
+    @patch('netlens.proxy_runtime.process_output', return_value='/Applications/Clash Verge.app/Contents/MacOS/verge-mihomo')
+    def test_config_priority_and_legacy_fallback(self, processes, snapshot_call, verify):
+        self.write_config('clash-verge.yaml', '127.0.0.1:9001')
+        self.write_config('config.yaml', '127.0.0.1:9002')
+        collect_proxy_runtime(self.home)
+        verify.assert_called_once_with('http://127.0.0.1:9002', 'Clash Verge Rev')
+        snapshot_call.assert_called_once_with('Clash Verge Rev', 'http://127.0.0.1:9002', 'config.yaml-private')
+        (self.clash / 'config.yaml').write_text('mode: rule\n', encoding='utf-8')
+        collect_proxy_runtime(self.home)
+        snapshot_call.assert_called_with('Clash Verge Rev', 'http://127.0.0.1:9001', 'clash-verge.yaml-private')
+
+    @patch('netlens.proxy_runtime.verify_owner')
+    @patch('netlens.proxy_runtime.snapshot')
+    @patch('netlens.proxy_runtime.process_output', return_value='/usr/libexec/other')
+    def test_leftover_configs_do_not_attempt_controller_access(self, processes, snapshot_call, verify):
+        self.write_config('config.yaml', '127.0.0.1:9002')
+        stash = self.home / 'Library/Group Containers/group.ws.stash.app/Library/Preferences/group.ws.stash.app.plist'
+        stash.parent.mkdir(parents=True)
+        stash.write_bytes(plistlib.dumps({'stash-device-secret': 'private'}))
+        clients = collect_proxy_runtime(self.home)['clients']
+        self.assertEqual([c['app'] for c in clients], ['Stash', 'Clash Verge Rev'])
+        self.assertTrue(all(c['running'] is False and c['status'] == 'not_running' for c in clients))
+        self.assertTrue(all(c['reason'] == '未运行（仅发现本机配置）' for c in clients))
+        self.assertNotIn('private', str(clients))
+        snapshot_call.assert_not_called()
+        verify.assert_not_called()
+
+    @patch('netlens.proxy_runtime.process_output', return_value='')
+    def test_unavailable_process_list_does_not_claim_proxy_is_stopped(self, processes):
+        self.write_config('config.yaml', '127.0.0.1:9002')
+        client, = collect_proxy_runtime(self.home)['clients']
+        self.assertFalse(client['running'])
+        self.assertEqual(client['status'], 'unknown')
+        self.assertIn('无法读取进程列表', client['reason'])
+        self.assertIn('无法确认运行状态', client['reason'])
+
+    @patch('netlens.proxy_runtime.verify_owner')
+    @patch('netlens.proxy_runtime.process_output', return_value='verge-mihomo')
+    def test_clash_http_snapshot_retries_legacy_config_after_401(self, processes, verify):
+        self.write_config('config.yaml', '127.0.0.1:9002')
+        self.write_config('clash-verge.yaml', '127.0.0.1:9001')
+        replies = {'/configs': {'mode': 'rule'}, '/proxies': {'proxies': {}}, '/connections': {'connections': []}}
+
+        def fetch(endpoint, secret, path):
+            if endpoint.endswith(':9002'):
+                raise urllib.error.HTTPError(endpoint + path, 401, 'Unauthorized', None, None)
+            return replies[path]
+
+        with patch('netlens.proxy_runtime.snapshot', side_effect=lambda app, endpoint, secret:
+                   snapshot(app, endpoint, secret, fetch)) as snapshot_call:
+            client, = collect_proxy_runtime(self.home)['clients']
+        self.assertEqual(client['status'], 'ok')
+        self.assertEqual(client['mode'], 'rule')
+        self.assertEqual([args[0] for args, _ in verify.call_args_list],
+                         ['http://127.0.0.1:9002', 'http://127.0.0.1:9001'])
+        self.assertEqual([args[2] for args, _ in snapshot_call.call_args_list],
+                         ['config.yaml-private', 'clash-verge.yaml-private'])
+
+    @patch('netlens.proxy_runtime.process_executable')
+    @patch('netlens.proxy_runtime.subprocess.run')
+    def test_netstat_fallback_validates_listener_port_and_owner(self, run, executable):
+        def netstat_row(address, state, owner):
+            return f'tcp4 0 0 {address} *.* {state} 0 0 131072 131072 {owner} 00000 00000000'
+
+        command = ['/usr/sbin/netstat', '-anv', '-p', 'tcp']
+        executable.return_value = '/Library/Application Support/clash-verge-service/cores/verge-mihomo'
+        unrelated = netstat_row('127.0.0.1.19090', 'LISTEN', 'unknown:123')
+        established = netstat_row('127.0.0.1.9090', 'ESTABLISHED', 'unknown:123')
+        listener = netstat_row('127.0.0.1.9090', 'LISTEN', 'verge-mihomo:456')
+        run.side_effect = [Mock(returncode=1, stdout=''), Mock(returncode=0, stdout='\n'.join([unrelated, established, listener]))]
+        verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+        self.assertEqual(run.call_args.args[0], command)
+        executable.assert_called_with(456)
+        executable.return_value = '/tmp/verge-mihomo'
+        run.side_effect = [Mock(returncode=1, stdout=''), Mock(returncode=0, stdout=listener)]
+        with self.assertRaises(ValueError):
+            verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+        executable.side_effect = lambda pid: '/Library/Application Support/clash-verge-service/cores/verge-mihomo' if pid == 456 else '/usr/bin/unrelated'
+        for other in (netstat_row('*.9090', 'LISTEN', owner) for owner in ('unrelated:1', 'verge-mihomo:0', ':123')):
+            with self.subTest(row=other):
+                run.side_effect = [Mock(returncode=1, stdout=''), Mock(returncode=0, stdout=listener + '\n' + other)]
+                with self.assertRaises(ValueError):
+                    verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+        run.reset_mock(side_effect=True)
+        run.return_value = Mock(returncode=0, stdout='cunrelated\n')
+        with self.assertRaises(ValueError):
+            verify_owner('http://127.0.0.1:9090', 'Clash Verge Rev')
+        self.assertEqual(run.call_count, 1)
+
+    @patch('netlens.proxy_runtime.snapshot')
+    @patch('netlens.proxy_runtime.process_output')
+    def test_tcp_controller_ownership_failure_sends_no_request(self, processes, snapshot_call):
+        self.write_config('config.yaml', '127.0.0.1:9002')
+        processes.side_effect = ['verge-mihomo', 'cunrelated\n']
+        client, = collect_proxy_runtime(self.home)['clients']
+        self.assertTrue(client['running'])
+        self.assertEqual(client['status'], 'unknown')
+        snapshot_call.assert_not_called()
+
+    @patch('netlens.proxy_runtime.snapshot', return_value={'running': True, 'status': 'ok'})
+    @patch('netlens.proxy_runtime.process_output', return_value='verge-mihomo\n')
+    def test_unix_config_requires_existing_socket_and_uses_read_only_transport(self, processes, snapshot_call):
+        path = self.home / 'a.sock'
+        (self.clash / 'config.yaml').write_text(f'external-controller-unix: "{path}"\nsecret: demo\n', encoding='utf-8')
+        path.touch()
+        self.assertEqual(collect_proxy_runtime(self.home)['clients'][0]['status'], 'unknown')
+        snapshot_call.assert_not_called()
+        path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            self.assertEqual(collect_proxy_runtime(self.home)['clients'][0]['status'], 'ok')
+            snapshot_call.assert_called_once_with('Clash Verge Rev', path.resolve(), 'demo', unix_request)
+
+    def test_unix_path_rejects_relative_missing_and_escaped_paths(self):
+        for path in ('relative.sock', str(self.home / 'missing.sock')):
+            with self.subTest(path=path), self.assertRaises((OSError, ValueError)):
+                unix_endpoint(path, self.home)
+        link = self.home / 'escape.sock'
+        link.symlink_to('/dev/null')
+        with self.assertRaises(ValueError):
+            unix_endpoint(str(link), self.home)
+
+    @patch('netlens.proxy_runtime.socket.socket')
+    @patch('netlens.proxy_runtime.unix_peer_pid', return_value=123)
+    @patch('netlens.proxy_runtime.process_executable', return_value='/usr/bin/python3')
+    def test_unix_checks_connected_peer_before_sending_secret(self, process, peer, socket_factory):
+        with self.assertRaises(ValueError):
+            unix_request(self.home / 'fake.sock', 'private-secret', '/configs')
+        process.assert_called_once_with(123)
+        socket_factory.return_value.sendall.assert_not_called()
+        socket_factory.return_value.close.assert_called_once()
+
+    @patch('netlens.proxy_runtime.socket.socket')
+    @patch('netlens.proxy_runtime.unix_peer_pid', return_value=123)
+    @patch('netlens.proxy_runtime.process_executable', return_value='/Applications/Clash Verge.app/verge-mihomo')
+    def test_unix_get_auth_and_json_response(self, process, peer, socket_factory):
+        from io import BytesIO
+
+        body = b'{"mode":"rule"}'
+        sock = socket_factory.return_value
+        sock.makefile.return_value = BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n' + body)
+        self.assertEqual(unix_request(self.home / 'fake.sock', 'private-secret', '/configs'), {'mode': 'rule'})
+        socket_factory.assert_called_once_with(socket.AF_UNIX, socket.SOCK_STREAM)
+        wire = sock.sendall.call_args.args[0]
+        self.assertTrue(wire.startswith(b'GET /configs HTTP/1.1\r\n'))
+        self.assertIn(b'Authorization: Bearer private-secret\r\n', wire)
+
+    @patch('netlens.proxy_runtime.socket.socket')
+    @patch('netlens.proxy_runtime.unix_peer_pid', return_value=123)
+    @patch('netlens.proxy_runtime.process_executable')
+    def test_unix_rejects_clash_like_names_outside_trusted_paths(self, process, peer, socket_factory):
+        for executable in (
+            'verge-mihomo',
+            str(self.home / 'Clash Verge.app' / 'verge-mihomo'),
+            '/Applications/Clash Verge.app-copy/Contents/MacOS/verge-mihomo',
+            '/Applications/Clash Verge.app/../verge-mihomo',
+        ):
+            with self.subTest(executable=executable):
+                process.return_value = executable
+                with self.assertRaisesRegex(ValueError, 'controller_owner_unknown'):
+                    unix_request(self.home / 'fake.sock', 'private-secret', '/configs')
+        socket_factory.return_value.sendall.assert_not_called()
+
+    @patch('netlens.proxy_runtime.socket.socket')
+    @patch('netlens.proxy_runtime.unix_peer_pid', return_value=123)
+    @patch('netlens.proxy_runtime.process_executable',
+           return_value='/Library/Application Support/clash-verge-service/clash-verge-service')
+    def test_unix_trusted_service_can_receive_authentication(self, process, peer, socket_factory):
+        from io import BytesIO
+
+        sock = socket_factory.return_value
+        sock.makefile.return_value = BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+        self.assertEqual(unix_request(self.home / 'fake.sock', 'private-secret', '/configs'), {})
+        self.assertIn(b'Authorization: Bearer private-secret\r\n', sock.sendall.call_args.args[0])
+
+    def test_process_executable_resolves_running_python(self):
+        executable = Path(process_executable(os.getpid()))
+        self.assertTrue(executable.is_absolute())
+        self.assertTrue(executable.is_file())
+        self.assertTrue(executable.name.lower().startswith('python'))
+        with self.assertRaisesRegex(ValueError, 'controller_owner_unknown'):
+            process_executable(0)
+
+    def test_snapshot_removes_secret_even_if_echoed_in_selected_fields(self):
+        secret = 'synthetic-private-secret'
+        replies = {
+            '/configs': {'mode': 'rule'},
+            '/proxies': {'proxies': {secret: {'now': 'node-' + secret}}},
+            '/connections': {'connections': [{'chains': [secret], 'rulePayload': secret}]},
+        }
+        client = snapshot('Stash', 'http://127.0.0.1:9090', secret, lambda e, s, path: replies[path])
+        self.assertTrue(client['running'])
+        self.assertEqual(client['status'], 'ok')
+        self.assertNotIn(secret, str(client))
