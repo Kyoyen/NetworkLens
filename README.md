@@ -25,11 +25,11 @@
 
 ## 直接使用
 
-- 图形版：从 [私有仓库 Releases](https://github.com/Kyoyen/NetworkLens/releases/latest) 下载 DMG，将 `网络观察.app` 拖入“应用程序”后打开。也提供 ZIP 包。**下载版内置 Python，无需安装 Python、依赖或编译工具。**
+- 图形版：从 [GitHub Releases](https://github.com/Kyoyen/NetworkLens/releases/latest) 下载 DMG，将 `网络观察.app` 拖入“应用程序”后打开。也提供 ZIP 包。**下载版内置 Python，无需安装 Python、依赖或编译工具。**
 - 终端版：在 App 的“检查”菜单选择“打开终端版”，或双击下载包里的 `网络观察-终端.command`；同样无需外部 Python。按 **C** 检查，**M** 开始/停止观察，**N** 记下现场现象，**E** 导出，**H** 查看历史、**L** 返回实时，**1–8** 切换页面（第 8 页查看代理状态），**/** 搜索帮助，**[ / ]** 切换排查问题，**S** 复制搜索词，**P/A** 预览确认后复制问题描述／Agent 提示词，**Q** 退出。
 - 源码开发：在完整源码目录中运行 `python3 -m netlens tui` 或 `python3 -m netlens gui`，仅此方式需要自行准备 Python。
 
-下载包适用于 macOS 14+，包含 Apple Silicon 和 Intel 两种架构；Apple Silicon 已实测，Intel 实机及旧版 macOS 尚未实测。当前版本为 ad-hoc 签名，**未经过 Apple Developer ID 签名与公证**。首次打开可能被 macOS 拦截，按 [Apple 的官方说明](https://support.apple.com/102445) 在“系统设置 → 隐私与安全”确认“仍要打开”；不要关闭 Gatekeeper。私有仓库附件需要登录有访问权限的 GitHub 账号。
+下载包适用于 macOS 14+，包含 Apple Silicon 和 Intel 两种架构；Apple Silicon 已实测，Intel 实机及旧版 macOS 尚未实测。当前版本为 ad-hoc 签名，**未经过 Apple Developer ID 签名与公证**。首次打开可能被 macOS 拦截，按 [Apple 的官方说明](https://support.apple.com/102445) 在“系统设置 → 隐私与安全”确认“仍要打开”；不要关闭 Gatekeeper。
 
 第一次使用先确认首页列出的网站，再点击“开始检查”。结果页按“已观察到什么、意味着什么、具体怎么做、怎样判断结果”给出建议。页面不要求先导出才能排查。进入“持续观察”页后选择 15/30/60 秒的采样间隔和 5/10/30/60 分钟的观察时长，正常使用发生故障的 App，在异常或切换网络时添加备注，然后停止观察并导出求助包。等待定时检查期间，可以点击“立即补采一次”，额外结果记入本段观察。当前已发出的检查会在自身时限内结束。
 

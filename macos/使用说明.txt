@@ -9,7 +9,7 @@
 
 首次打开提示
 当前版本未使用 Apple Developer ID 签名，也未经过 Apple 公证。
-如果 macOS 阻止打开，请确认文件来自你有权限访问的 Kyoyen/NetworkLens 私有仓库；
+如果 macOS 阻止打开，请确认文件来自 Kyoyen/NetworkLens 官方 Releases；
 按 Apple 的说明，在“系统设置 → 隐私与安全”查看本应用的提示并选择“仍要打开”。
 https://support.apple.com/102445
 请勿关闭 Gatekeeper 或安装额外的 Python、编译工具。
