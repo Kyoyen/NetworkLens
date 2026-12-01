@@ -12,8 +12,8 @@ def main():
     parser = argparse.ArgumentParser(description='Network Lens 网络观察 · 无需 AI 的 macOS 本地诊断')
     parser.add_argument('mode', nargs='?', default='gui', choices=['gui','serve','tui','collect','export'])
     parser.add_argument('--data-dir', help='记录存储目录；默认用户 Library/Application Support/NetworkLens')
-    parser.add_argument('--target', action='append', help='无凭据与查询参数的 HTTP/HTTPS 网址，最多三个')
-    parser.add_argument('--proxy', default='', help='选填本机 HTTP/SOCKS5 代理，例如 http://127.0.0.1:7890')
+    parser.add_argument('--target', action='append', help='无凭据与查询参数的 HTTP/HTTPS 网址，最多六个')
+    parser.add_argument('--proxy', default='', help='选填本机 HTTP/SOCKS5 代理地址和端口；留空时自动跟随系统代理')
     parser.add_argument('--logs', action='store_true', help='读取最近 5 分钟系统网络日志（可能受权限限制）')
     parser.add_argument('--session', help='导出历史记录编号')
     parser.add_argument('--format', default='zip', choices=['zip','md','html'],

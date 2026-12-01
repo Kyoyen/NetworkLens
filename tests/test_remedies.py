@@ -76,6 +76,56 @@ class RemediesTest(unittest.TestCase):
             item = self.hits(sample(fp=fp))['stale_system_proxy']
             self.assertEqual([cmd['cmd'] for cmd in item['commands']], [f'networksetup -set{switch}state "Wi-Fi" off'])
 
+    def test_explicit_proxy_response_vetoes_stale_system_proxy(self):
+        fp = {'系统代理': dict(HTTPEnable='1', HTTPProxy='127.0.0.1', HTTPPort='7897'), 'TCP 监听地址': []}
+        failed = probe(7, route=PROXY)
+        for http, code in ((200, 0), (407, 0), (503, 0), (200, 28)):
+            with self.subTest(http=http, code=code):
+                replied = probe(code, target='https://two.example/', route=PROXY, http=http)
+                self.assertNotIn('stale_system_proxy', self.hits(sample(failed, replied, fp=fp)))
+        self.assertIn('stale_system_proxy', self.hits(sample(failed, probe(0, http=200), fp=fp)))
+        for address in ('127.0.0.1:7897', '[::1]:7897', '*:7897'):
+            fp['TCP 监听地址'] = [address]
+            self.assertNotIn('stale_system_proxy', self.hits(sample(failed, fp=fp)))
+
+    def test_incomplete_system_socket_table_cannot_establish_missing_listener(self):
+        fp = {'系统代理': dict(HTTPEnable='1', HTTPProxy='127.0.0.1', HTTPPort='7897'), 'TCP 监听地址': []}
+        evidence = [dict(id='listeners', status='ok'), dict(id='netstat_listeners', status='unknown')]
+        self.assertNotIn('stale_system_proxy', self.hits(sample(probe(7, route=PROXY), fp=fp, evidence=evidence)))
+
+    def test_success_exempts_only_the_tested_proxy_port(self):
+        fields = dict(HTTPEnable='1', HTTPProxy='127.0.0.1', HTTPPort='7890',
+                      HTTPSEnable='1', HTTPSProxy='127.0.0.1', HTTPSPort='7897')
+        fp = {'系统代理': fields, 'TCP 监听地址': []}
+        replied = dict(probe(0, route=PROXY, http=200), proxy_source='manual',
+                       proxy_address='http://127.0.0.1:7897')
+        remedy = self.hits(sample(replied, fp=fp))['stale_system_proxy']
+        self.assertIn('7890', remedy['evidence'])
+        self.assertNotIn('7897', remedy['evidence'])
+        self.assertEqual([c['cmd'] for c in remedy['commands']], ['networksetup -setwebproxystate "Wi-Fi" off'])
+        fields['HTTPEnable'] = '0'
+        replied['proxy_source'] = 'system'
+        self.assertNotIn('stale_system_proxy', self.hits(sample(replied, fp=fp)))
+
+    def test_older_proxy_label_or_fact_identifies_responsive_port(self):
+        fp = {'系统代理': dict(HTTPEnable='1', HTTPProxy='localhost', HTTPPort='7890'), 'TCP 监听地址': []}
+        for label, fact in [('指定本机代理 http://127.0.0.1:7897', None),
+                            ('通过本机代理（手动填写）socks5h://[::1]:7897', None),
+                            ('指定代理', 'http://localhost:7897')]:
+            with self.subTest(label=label):
+                data = sample(dict(probe(28, route=PROXY, http=200), label=label), fp=fp)
+                data['facts'] = [{'id': 'proxy_test', 'value': fact}]
+                self.assertIn('stale_system_proxy', self.hits(data))
+
+    def test_reachable_proxy_suppresses_dhcp_unless_route_is_missing(self):
+        data = sample(probe(28), probe(0, route=PROXY, http=200))
+        hits = self.hits(data)
+        self.assertIn('direct_path_failure', hits)
+        self.assertNotIn('renew_network', hits)
+        data['fingerprint']['IPv4 默认路由'] = {}
+        data['evidence'] = [dict(id='route4', status='unknown', error='route: not in table')]
+        self.assertIn('renew_network', self.hits(data))
+
     def test_system_proxy_requires_complete_local_evidence(self):
         fields = dict(HTTPEnable='1', HTTPProxy='127.0.0.1', HTTPPort='7890')
         for changed, listeners in [({}, ['*:7890']), ({'HTTPEnable': '0'}, []), ({'HTTPPort': 'bad'}, []),

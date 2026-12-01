@@ -20,7 +20,7 @@
 </div>
 <section id="quick-workbench" class="quick-workbench" aria-label="检查选项">
   <div class="workbench-controls">
-    <div class="target-controls" role="group" aria-label="要检查的网站（最多 3 个）">
+    <div class="target-controls" role="group" aria-label="要检查的网站（最多 6 个）">
       <div id="target-chips" class="target-chips"></div>
       <form id="target-add-form" class="target-add-form">
         <label for="target-add-input" class="sr-only">添加目标网址</label>
@@ -30,25 +30,32 @@
       <button id="target-bulk-toggle" type="button" class="text-button" aria-expanded="false" aria-controls="target-bulk">批量编辑</button>
     </div>
     <div class="proxy-controls">
-      <div class="proxy-input-row">
-        <label for="extra-proxy">对照代理</label>
-        <input id="extra-proxy" placeholder="http://127.0.0.1:7890" aria-describedby="quick-error" spellcheck="false">
-        <button id="fill-system-proxy" class="secondary-button hidden" type="button"></button>
-        <button id="proxy-input-help" class="text-button" type="button" aria-haspopup="dialog" aria-label="代理填写方法" title="代理填写方法"><span data-icon="guide"></span></button>
-      </div>
+      <span id="proxy-status" class="proxy-status">代理：正在读取系统设置…</span>
+      <span id="proxy-mismatch" hidden><span id="proxy-mismatch-label"></span><button id="proxy-follow" class="text-button" type="button">改为自动跟随</button></span>
+      <button id="try-listener" class="text-button" type="button" hidden></button>
+      <button id="proxy-toggle" class="text-button" type="button" aria-controls="proxy-editor" aria-expanded="false">切换 / 手动指定</button>
       <label class="quick-log-toggle" title="附带最近 5 分钟系统日志"><input id="quick-logs" class="switch" type="checkbox" role="switch" aria-label="附带最近 5 分钟系统日志">日志</label>
     </div>
   </div>
+  <div id="proxy-editor" class="proxy-editor" hidden>
+    <div id="proxy-choices" class="proxy-choices" aria-label="已识别的代理地址"></div>
+    <div class="proxy-input-row">
+      <label for="extra-proxy">手动地址</label>
+      <input id="extra-proxy" placeholder="协议://本机地址:端口" aria-describedby="quick-error" spellcheck="false" autocomplete="off">
+      <button id="proxy-auto" class="text-button" type="button">恢复自动跟随</button>
+    </div>
+  </div>
   <div id="target-bulk" class="target-bulk" hidden>
-    <label for="targets">目标网址 <span id="target-bulk-help">每行一个完整的 HTTP / HTTPS 地址，最多 3 个。请移除账号、链接参数和片段。</span></label>
-    <textarea id="targets" rows="3" spellcheck="false" aria-describedby="target-bulk-help quick-error">https://www.apple.com/
-https://www.baidu.com/
+    <label for="targets">目标网址 <span id="target-bulk-help">每行一个完整的 HTTP / HTTPS 地址，最多 6 个。请移除账号、链接参数和片段。</span></label>
+    <textarea id="targets" rows="6" spellcheck="false" aria-describedby="target-bulk-help quick-error">https://www.baidu.com/
+https://www.apple.com/
+https://github.com/
+https://www.google.com/
 https://chatgpt.com/</textarea>
   </div>
   <p id="quick-error" class="field-help input-error hidden" role="alert"></p>
 </section>
 <div id="sample-context" class="notice hidden"><span id="sample-position"></span><button id="latest-sample" class="text-button">查看最新一次</button></div>
-<details id="check-scope" class="first-check-scope"><summary>这次会检查什么</summary><div class="first-check-scope-content"><p class="field-help">只读取状态，不修改网络设置。</p><div class="scope-grid"><article><span class="scope-icon" data-icon="overview"></span><h3>这台 Mac 的网络设置</h3><p>读取 Wi‑Fi／有线网络接口、DNS 服务器、系统代理和 VPN 状态。</p></article><article><span class="scope-icon" data-icon="globe"></span><h3>下列网址能否连接</h3><p>记录 DNS 解析、TCP 连接、TLS 安全连接和网页下载的结果。</p></article><article><span class="scope-icon" data-icon="guide"></span><h3>错误说明与操作步骤</h3><p>说明哪个网站在哪一步失败，以及可以先打开什么设置、核对什么结果。</p></article></div><div class="target-scope"><span>检查网址</span><div id="target-list" class="target-list"></div><button id="scope-settings" class="secondary-button">更换网址</button></div><p class="field-help">某个网站或 App 无法使用时，请先更换为该服务的网址；默认网址仅用于对照。</p><p class="scope-limit">网站检查使用 curl 下载所填网址的内容，每次限时 6 秒。账号登录、通话、上传等操作需要回到原来的 App 验证。</p><details class="scope-not-covered"><summary>哪些信息需要自己补充？哪些内容应留在本机？</summary><p>本工具可读取接口、DNS、路由、系统代理、VPN 状态，并检查所填网址。已适配的本机代理控制接口可提供模式、策略组选择和连接快照；未取得时会说明原因与手动查看步骤。快照可能遗漏短连接，App 内部的登录、聊天、上传仍需实际验证。</p><p>密码、验证码、Cookie、访问令牌、代理订阅链接属于凭据，请勿填写或发给搜索引擎、论坛和 AI。公司域名、设备名、IP 地址和手写备注也可能识别你；生成求助资料时可先隐藏并预览。</p></details></div></details>
 <div id="overview-results" class="hidden">
   <div id="snapshot-guidance" class="snapshot-guidance hidden"><p id="snapshot-note"></p><button type="button" id="snapshot-observe" class="text-button">查看持续观察</button></div>
   <dl id="system-kpi-ribbon" aria-label="系统与代理状态速览"></dl>
@@ -67,10 +74,10 @@ https://chatgpt.com/</textarea>
         <p id="probe-caption" class="sr-only">点击域名可在浏览器验证。耗时条按本轮最长耗时显示比例。curl 累计时点见详情。</p>
         <div class="table-scroll"><table aria-describedby="probe-caption"><colgroup><col class="target-col"><col class="result-col"><col class="latency-col"><col class="detail-col"></colgroup><thead><tr><th scope="col">目标网址</th><th scope="col">状态</th><th scope="col" class="latency">耗时</th><th scope="col" class="probe-controls-heading">操作</th></tr></thead><tbody id="probes"></tbody></table></div>
       </section>
-      <section class="runtime-section"><div class="section-heading"><h2>代理软件与实际连接</h2><span id="runtime-time"></span></div><p class="section-caption">模式和策略组来自本机代理控制接口；策略组当前选择与具体连接的实际代理链分别展示。</p><div class="runtime-filters"><label class="sr-only" for="runtime-search">搜索代理组、目标、规则或节点</label><input id="runtime-search" type="search" placeholder="搜索域名、策略组、命中规则或节点"><label for="runtime-kind" class="sr-only">代理信息类型</label><select id="runtime-kind"><option value="all">策略组与连接</option><option value="connections">仅实际连接</option><option value="groups">仅策略组选择</option></select><button id="runtime-clear" class="text-button">清除筛选</button></div><div id="manual-proxy-card" class="manual-proxy-card hidden" tabindex="-1"></div>
+      <section class="runtime-section"><div class="section-heading"><h2>代理软件与实际连接</h2><span id="runtime-time"></span></div><p class="section-caption">模式和策略组来自本机代理控制接口；策略组当前选择与具体连接的实际代理链分别展示。</p><div class="runtime-filters"><label class="sr-only" for="runtime-search">搜索代理组、目标、规则或节点</label><input id="runtime-search" type="search" placeholder="搜索域名、策略组、命中规则或节点"><label for="runtime-kind" class="sr-only">代理信息类型</label><select id="runtime-kind"><option value="overview">代理概况</option><option value="all">策略组与连接</option><option value="connections">仅实际连接</option><option value="groups">仅策略组选择</option></select><button id="runtime-clear" class="text-button">清除筛选</button></div><div id="manual-proxy-card" class="manual-proxy-card hidden" tabindex="-1"></div>
 <div id="runtime-clients"></div>
-<details id="manual-proxy-editor" class="runtime-manual manual-proxy-editor"><summary>手动补充代理信息</summary>
-<form id="manual-proxy-form">
+<div id="manual-proxy-editor" class="runtime-manual manual-proxy-editor"><button type="button" class="text-button" id="manual-proxy-toggle" aria-controls="manual-proxy-form" aria-expanded="false">手动补充代理信息</button>
+<form id="manual-proxy-form" hidden>
 <div class="manual-proxy-fields">
 <label>软件名<input id="manual-proxy-software" maxlength="64" spellcheck="false" aria-describedby="manual-proxy-error"></label>
 <label>模式<select id="manual-proxy-mode"><option value="">请选择</option><option value="rule">规则 · Rule</option><option value="global">全局 · Global</option><option value="direct">直连 · Direct</option><option value="pac">自动代理 · PAC</option><option value="unknown">未知 · Unknown</option></select></label>
@@ -80,7 +87,7 @@ https://chatgpt.com/</textarea>
 <p id="manual-proxy-error" class="input-error field-help hidden" role="alert"></p>
 <div class="manual-proxy-actions"><button id="manual-proxy-save" class="secondary-button" type="submit">保存代理信息</button><span class="field-help">保存在当前记录，全部留空可清除。</span></div>
 </form>
-</details></section>
+</div></section>
     </div>
     <section id="assessment-section" class="assessment-section"><div class="section-heading"><h2>排查步骤</h2><button id="assessment-help" class="text-button">了解检查范围</button></div><div id="assessment-issues"></div></section>
   </div>
@@ -88,24 +95,20 @@ https://chatgpt.com/</textarea>
     <div class="section-heading"><h2 id="repair-heading">可以自己尝试的修复</h2></div>
     <div id="repair-options"></div>
   </section>
-  <div class="overview-disclosures">
-    <details class="checks-section"><summary>检查概览 <span id="assessment-scope"></span></summary><div id="assessment-checks" class="check-grid"></div></details>
-    <details class="additional-findings"><summary>其他检查说明 <span id="finding-count"></span></summary><div id="findings"></div></details>
-    <details class="other-information"><summary>全部配置与检查范围 <span id="fact-count"></span></summary>
-      <p id="result-explanation" class="description"></p>
-      <div id="hero-targets" class="hero-targets hidden" aria-label="本轮实际检查的网址"></div>
-      <p id="scope-detail" class="description"></p>
-      <section class="system-section"><h2>Mac 网络设置</h2><div id="key-facts" class="fact-list"></div></section>
-      <div id="facts" class="fact-list"></div>
-    </details>
-  </div>
+  <section class="additional-findings"><div class="section-heading"><h2>其他检查发现</h2><span id="finding-count"></span></div><div id="findings"></div></section>
+  <button type="button" class="text-button" data-view="evidence">查看完整配置与原始信息</button>
 </div>
 </section>
 <section id="view-timeline" class="view hidden"><div class="page-intro"><div class="eyebrow">持续观察</div><h1 id="observe-title">定时检查网络，记录连接变化</h1><p id="observe-guidance">按设定间隔自动检查相同网址。使用出现问题的 App，在断连、卡顿或恢复时保存一条备注。</p></div>
 <section class="observation-panel session-assessment" aria-labelledby="session-heading"><div class="section-heading"><h2 id="session-heading">本次观察结论</h2></div><div id="session-conclusion"></div></section>
 <div class="observation-panel"><div id="observation-setup" class="observation-controls"><label>每隔 <select id="timeline-interval"><option value="15">15 秒</option><option value="30" selected>30 秒</option><option value="60">60 秒</option></select>检查一次</label><label>观察 <select id="timeline-duration"><option value="300">5 分钟</option><option value="600" selected>10 分钟</option><option value="1800">30 分钟</option><option value="3600">60 分钟</option></select></label><button id="monitor" class="primary">开始观察 10 分钟</button><button id="stop" class="hidden">停止并保留记录</button><button id="observe-settings" class="text-button">检查说明</button></div><div id="observe-progress" class="observe-progress hidden"><div class="observation-meter"><progress id="observation-progress" max="100" value="0" aria-label="观察进度"></progress><span class="observation-fill" aria-hidden="true"></span></div><span id="observation-status" aria-live="polite"></span><button id="sample-now" class="secondary-button hidden" type="button">立即补采一次</button></div><div id="observation-finish" class="observation-finish hidden"><button id="observe-results" class="secondary-button">查看最近一次结果</button><button id="export-toggle">生成搜索与求助资料</button><span id="observation-summary">检查与备注已保存在本机</span></div><form id="note-form" class="note-form hidden"><label for="note">记录故障现象</label><div><input id="note" maxlength="500" placeholder="例如：视频通话断开，但网页还能打开"><button type="submit">保存备注</button></div><p id="note-error" class="field-help input-error hidden" role="alert"></p><div class="quick-notes"><button type="button" data-note="切换节点：">切换节点</button><button type="button" data-note="切换 Wi-Fi：">切换 Wi-Fi</button><button type="button" data-note="App 报错：">App 报错</button><button type="button" data-note="网络恢复：">已恢复</button></div></form></div><div id="observation-results" class="hidden"><div class="section-heading"><h2>检查与变化</h2><span id="observation-counts"></span></div><p class="timeline-caption"><span id="timeline-range"></span><span id="timeline-hint"> · 点击时间点查看结果</span></p><p id="observation-latest" class="description hidden"></p><div id="sample-strip" class="sample-strip" aria-label="按时间排列的检查记录"></div><section id="sample-comparison" class="sample-comparison"></section><div class="tool-filters"><label for="timeline-filter">事件</label><select id="timeline-filter"><option value="all">全部</option><option value="changes">状态与配置变化</option><option value="notes">故障备注</option></select></div><div id="timeline" class="timeline"></div><p class="field-help">例如每隔 30 秒检查一次时，间隔内的短暂断连需要通过备注补充。</p></div></section>
 <section id="view-history" class="view hidden"><div class="page-intro"><div class="eyebrow">检查记录</div><h1>历史检查记录</h1><p>按时间、网站和结果筛选；选中记录后查看变化或生成求助资料。</p></div><div class="search-bar"><span data-icon="search"></span><label class="sr-only" for="history-search">搜索检查记录</label><input id="history-search" type="search" placeholder="搜索日期、网站或检查结果"><button id="history-clear" class="text-button hidden">清除</button></div><div class="tool-filters"><label for="history-filter">记录类型</label><select id="history-filter"><option value="all">全部记录</option><option value="attention">有异常</option><option value="observation">持续观察</option></select></div><div class="section-heading record-heading"><h2 id="history-count">记录</h2></div><div id="records-list" class="records-list"></div></section>
-<section id="view-evidence" class="view hidden"><div class="page-intro"><div class="eyebrow">原始信息</div><h1>系统命令与原始输出</h1><p>搜索或分类查看命令与输出。本机原文可能含私人信息；对外发送请用“搜索与求助”。</p></div><div class="section-heading"><h2>采集明细</h2><span id="evidence-time"></span></div><div class="search-bar"><span data-icon="search"></span><label class="sr-only" for="evidence-search">搜索命令、域名或错误</label><input id="evidence-search" type="search" placeholder="搜索命令、域名或错误文字"><button id="evidence-clear" class="text-button hidden">清除筛选</button></div><div class="evidence-filters"><label for="evidence-category">分类</label><select id="evidence-category"><option value="all">全部</option><option value="proxy">代理与 VPN</option><option value="network">接口与路由</option><option value="dns">DNS</option><option value="probe">网站探测</option><option value="logs">系统日志</option></select><label><input id="evidence-problems" type="checkbox"> 仅看失败或未取得</label><span id="evidence-count"></span></div><div id="evidence" class="evidence-list"></div></section>
+<section id="view-evidence" class="view hidden"><div class="page-intro"><div class="eyebrow">原始信息</div><h1>完整配置与原始信息</h1><p>搜索或分类查看命令与输出。本机原文可能含私人信息；对外发送请用“搜索与求助”。</p></div><section id="sample-config" class="hidden">
+<div class="section-heading"><h2>本轮检查项目</h2><span id="assessment-scope"></span></div>
+<p id="result-explanation" class="description"></p><div id="hero-targets" class="hero-targets hidden" aria-label="本轮实际检查的网址"></div>
+<p id="scope-detail" class="description"></p><div id="assessment-checks" class="check-grid"></div>
+<div class="section-heading"><h2>Mac 网络设置</h2><span id="fact-count"></span></div><div id="key-facts" class="fact-list"></div><div id="facts" class="fact-list"></div>
+</section><div class="section-heading"><h2>采集明细</h2><span id="evidence-time"></span></div><div class="search-bar"><span data-icon="search"></span><label class="sr-only" for="evidence-search">搜索命令、域名或错误</label><input id="evidence-search" type="search" placeholder="搜索命令、域名或错误文字"><button id="evidence-clear" class="text-button hidden">清除筛选</button></div><div class="evidence-filters"><label for="evidence-category">分类</label><select id="evidence-category"><option value="all">全部</option><option value="proxy">代理与 VPN</option><option value="network">接口与路由</option><option value="dns">DNS</option><option value="probe">网站探测</option><option value="logs">系统日志</option></select><label><input id="evidence-problems" type="checkbox"> 仅看失败或未取得</label><span id="evidence-count"></span></div><div id="evidence" class="evidence-list"></div></section>
 <section id="view-share" class="view hidden">
 <div class="page-intro tool-page-header"><div><h1>搜索与求助</h1><p>将检查结果整理成一段能直接发给 AI 的文字，也可以自己搜索错误原因。</p></div><span id="share-state" class="state-badge">待检查</span></div>
 <div id="share-empty" class="share-empty"><span class="empty-icon" data-icon="export"></span><h2>还没有可用的检查记录</h2><p>先检查网络，或选择已有记录。</p><div class="share-actions"><button data-view="overview" class="primary">去检查</button><button data-view="history">选择记录</button></div></div>
@@ -120,13 +123,13 @@ https://chatgpt.com/</textarea>
 <label><input type="radio" name="share-preset" id="preset-personal"><span>完整导出 · 发给自己的 AI</span></label>
 </fieldset>
 <p id="share-personal-warning" class="notice warn hidden">域名和节点名会出现在文件里，只建议发给你自己配置的 AI 模型。</p>
-<details class="share-policy-details"><summary>高级选项 <span id="share-custom" class="state-badge hidden">自定义</span></summary><div class="share-switches">
+<button type="button" id="share-advanced" class="text-button" aria-controls="share-switches" aria-expanded="false">高级选项</button> <span id="share-custom" class="state-badge hidden">自定义</span><div id="share-switches" class="share-switches" hidden>
 <label class="switch-row"><span><strong>保留域名</strong><small>可能识别公司或内部系统</small></span><input id="share-domains" type="checkbox" role="switch"></label>
 <label class="switch-row"><span><strong>包含故障备注</strong><small>自填的人名、业务内容需核对</small></span><input id="share-notes" type="checkbox" role="switch"></label>
 <label class="switch-row"><span><strong>包含代理连接快照</strong><small>反映访问网站与连接时间</small></span><input id="share-connections" type="checkbox" role="switch"></label>
 <label class="switch-row"><span><strong>分享手动节点原名与命中规则</strong><small id="share-proxy-details-hint">关闭时用节点代号，隐藏手动规则文字</small></span><input id="share-proxy-details" type="checkbox" role="switch" aria-describedby="share-proxy-details-hint"></label>
 <label class="switch-row"><span><strong>包含原始命令输出</strong><small>日志可能带有私人信息</small></span><input id="share-raw" type="checkbox" role="switch"></label>
-</div></details><details class="share-policy-details"><summary>默认隐藏什么？</summary><p>默认隐藏网址、IP、设备与节点标识，不附备注、代理连接快照和原始输出。自动清理无法识别全部自由文本，发给 AI 也属于分享。</p></details>
+</div>
 <button id="share-generate" class="primary generate-button">生成求助资料</button><p id="share-pending" class="field-help"></p><p id="share-error" class="notice error hidden" role="alert"></p>
 </aside>
 <div class="share-output-workspace"><h2 class="share-step-heading">③ 选择去处</h2>
@@ -136,24 +139,23 @@ https://chatgpt.com/</textarea>
 <section class="share-preview-console"><h2>发给 AI 对话（Cherry Studio、ChatGPT 等）</h2><div class="preview-toolbar"><div class="segmented preview-tabs" role="tablist" aria-label="分享资料预览"><button id="tab-ai" role="tab" data-preview="ai" aria-selected="true" aria-controls="preview-ai" class="active">对话全文</button><button id="tab-full" role="tab" data-preview="full" aria-selected="false" aria-controls="preview-full" tabindex="-1">完整资料</button></div><button id="share-privacy-toggle" class="text-button" aria-expanded="false" aria-controls="share-privacy-panel">隐私清单</button></div>
 <div id="share-privacy-panel" class="share-privacy-panel hidden"><div class="privacy-summary"><div><h3>本次包含</h3><ul id="share-included"></ul></div><div><h3>已隐藏 / 排除</h3><ul id="share-removed"></ul></div></div><div class="privacy-review-note"><h3>本人核对</h3><ul id="share-warnings"></ul><p>自动处理可能遗漏自由文本中的私人信息。</p></div></div>
 <div id="preview-ai" role="tabpanel" aria-labelledby="tab-ai"><textarea id="share-ai-text" class="share-text preview-editor" readonly aria-label="发给 AI 的全文" rows="12"></textarea></div>
-<div id="preview-full" role="tabpanel" aria-labelledby="tab-full" class="hidden"><div class="preview-find"><label class="sr-only" for="preview-search">搜索完整资料</label><input id="preview-search" type="search" placeholder="查找错误码、代号或字段"><button id="preview-find-next">查找下一处</button><span id="preview-match-count"></span></div><textarea id="share-preview-text" class="share-text preview-editor full-preview" readonly aria-label="完整资料" rows="12"></textarea><span class="small-caption">与导出内容一致；地址代号不能填入网络设置。</span></div>
+<div id="preview-full" role="tabpanel" aria-labelledby="tab-full" class="hidden"><div class="preview-find"><label class="sr-only" for="preview-search">搜索完整资料</label><input id="preview-search" type="search" placeholder="查找错误码、代号或字段"><button id="preview-find-next">查找下一处</button><span id="preview-match-count"></span></div><textarea id="share-preview-text" class="share-text preview-editor full-preview" readonly aria-label="完整资料" rows="12"></textarea><span class="small-caption">地址代号不能填入网络设置。</span><h3>问题描述</h3><textarea id="share-question-text" class="share-text" readonly aria-label="问题描述" rows="4"></textarea><button id="copy-summary" disabled>复制问题描述</button>
+<h3>Agent 提示词</h3><textarea id="share-agent-text" class="share-text" readonly aria-label="Agent 提示词" rows="4"></textarea><button id="copy-agent" disabled>复制 Agent 提示词</button></div>
 <label class="share-confirm"><input id="share-reviewed" type="checkbox"><span>已检查预览，没有密码、订阅链接或不愿分享的内容。</span></label>
 <div class="delivery-toolbar"><button id="copy-ai" class="primary" disabled>复制全文</button><button id="export-ai" disabled>保存 .md 文件</button></div>
 <p class="small-caption">复制后在 AI 对话里粘贴发送。<br>或保存后把文件拖进对话框，再发送「请按文件里的要求帮我排查」。</p>
 <p id="share-review-required" class="small-caption">核对预览并勾选后，即可复制或保存。</p><p id="export-status" class="notice hidden" role="status" aria-live="polite"></p>
 </section>
 <section class="search-output"><div class="section-heading"><h2><span data-icon="search"></span>自己搜索</h2></div><div class="search-copy-bar"><textarea id="share-search-text" class="share-text keyword-text" readonly rows="4" aria-label="搜索关键词"></textarea><button id="copy-search" disabled>复制关键词</button></div><span class="small-caption">粘贴到搜索引擎，不含网址或身份信息。</span></section>
-<section class="share-delivery"><details><summary>完整资料包 ZIP（给能解压文件的 Agent 或技术人员）</summary>
-<p class="field-help">勾选上方复核后，保存 ZIP 并将提示词交给协助者。</p>
+<section class="share-delivery"><h2>发给技术人员或能解压 ZIP 的 Agent</h2>
 <div class="delivery-toolbar"><button id="export-zip" disabled>保存完整资料包 ZIP</button><button id="export-html" disabled>网页报告 HTML</button><button id="export-md" disabled>诊断报告 Markdown</button></div>
-<details><summary>单独查看问题描述和提示词</summary><textarea id="share-question-text" class="share-text" readonly aria-label="问题描述" rows="4"></textarea><button id="copy-summary" disabled>复制问题描述</button>
-<textarea id="share-agent-text" class="share-text" readonly aria-label="Agent 提示词" rows="4"></textarea><button id="copy-agent" disabled>复制 Agent 提示词</button></details>
+
 <p id="share-after-export" class="field-help hidden">解压 ZIP，打开 report.html 核对，再转交完整资料包。</p>
-<button id="export-open-folder" class="text-button">打开本机记录文件夹</button></details></section>
+<button id="export-open-folder" class="text-button">打开本机记录文件夹</button></section>
 </div></div></div></section>
-<section id="view-guide" class="view hidden"><div class="page-intro"><div class="eyebrow">帮助与排查</div><h1>搜索网络问题与错误码</h1><p>搜索现象、错误码或设置名称，查阅离线排查方法。</p></div><div class="search-bar help-search"><span data-icon="search"></span><label class="sr-only" for="help-search">搜索帮助</label><input id="help-search" type="search" placeholder="例如：网页能打开，App 却连不上"><button id="help-clear" class="text-button hidden">清除</button></div><div id="help-suggestions" class="help-suggestions"><button data-help-query="App">网页能开，App 失败</button><button data-help-query="代理">代理设置</button><button data-help-query="curl 28">连接超时</button><button data-help-query="隐私">分享隐私</button></div><div id="help-categories" class="filter-chips" aria-label="帮助分类"></div><div class="section-heading"><h2 id="help-results-label">常见问题</h2><span id="help-count"></span></div><div id="guide-topics" class="guide-topics"></div></section>
+<section id="view-guide" class="view hidden"><div class="page-intro"><div class="eyebrow">帮助与排查</div><h1>帮助与排查（常见 QA）</h1><p>搜索现象、错误码或设置名称，查阅离线排查方法。</p></div><div class="search-bar help-search"><span data-icon="search"></span><label class="sr-only" for="help-search">搜索帮助</label><input id="help-search" type="search" placeholder="例如：网页能打开，App 却连不上"><button id="help-clear" class="text-button hidden">清除</button></div><div id="help-suggestions" class="help-suggestions"><button data-help-query="App">网页能开，App 失败</button><button data-help-query="代理">代理设置</button><button data-help-query="curl 28">连接超时</button><button data-help-query="隐私">分享隐私</button></div><div id="help-categories" class="filter-chips" aria-label="帮助分类"></div><div class="section-heading"><h2 id="help-results-label">常见问题</h2><span id="help-count"></span></div><div id="guide-topics" class="guide-topics"></div></section>
 </main></div>
-<dialog id="settings" aria-labelledby="settings-title"><div class="dialog-heading"><h2 id="settings-title">检查说明</h2><button class="dialog-close" data-close="settings" aria-label="关闭设置">关闭</button></div><div class="dialog-body"><p class="description">目标网址和代理地址在“当前检查”页直接修改。点击“保存设置”后，下次打开会恢复所选设置。观察期间请先停止，再修改。</p><h3>填写网址</h3><p class="description">填写以 http:// 或 https:// 开头的网址。请移除 ? 后面的参数和 # 后面的内容，例如填写 https://chatgpt.com/。</p><h3>填写本机代理</h3><p class="description">使用代理软件时，可填写该软件显示的 HTTP 或 SOCKS5 监听地址，例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891。填写后增加代理对照检查；端口不清楚时留空，仍会检测系统已启用的本机代理。</p><p id="settings-error" class="notice error hidden" role="alert"></p><div class="observation-controls hidden" aria-hidden="true"><label>检查间隔 <select id="interval"><option value="15">15 秒</option><option value="30" selected>30 秒</option><option value="60">60 秒</option></select></label><label>观察时长 <select id="duration"><option value="300">5 分钟</option><option value="600" selected>10 分钟</option><option value="1800">30 分钟</option><option value="3600">60 分钟</option></select></label></div><label class="check-label"><input type="checkbox" id="include-logs"><span>附带最近 5 分钟系统网络日志</span></label><p class="field-help">日志用于查看最近 5 分钟的系统网络事件。读取结果和权限错误会保存在“原始信息”；日志中可能包含网络名称和地址。</p></div><div class="dialog-footer"><button id="settings-done">保存设置</button></div></dialog>
+<dialog id="settings" aria-labelledby="settings-title"><div class="dialog-heading"><h2 id="settings-title">检查说明</h2><button class="dialog-close" data-close="settings" aria-label="关闭设置">关闭</button></div><div class="dialog-body"><p class="description">目标网址和代理地址在“当前检查”页直接修改。点击“保存设置”后，下次打开会恢复所选设置。观察期间请先停止，再修改。</p><h3>填写网址</h3><p class="description">填写以 http:// 或 https:// 开头的网址。请移除 ? 后面的参数和 # 后面的内容，例如填写 https://chatgpt.com/。</p><h3>选择对照代理</h3><p class="description">默认跟随系统代理。需要比较其他端口时，在“当前检查”选择已识别的监听端口或填写代理软件显示的地址。</p><p id="settings-error" class="notice error hidden" role="alert"></p><div class="observation-controls hidden" aria-hidden="true"><label>检查间隔 <select id="interval"><option value="15">15 秒</option><option value="30" selected>30 秒</option><option value="60">60 秒</option></select></label><label>观察时长 <select id="duration"><option value="300">5 分钟</option><option value="600" selected>10 分钟</option><option value="1800">30 分钟</option><option value="3600">60 分钟</option></select></label></div><label class="check-label"><input type="checkbox" id="include-logs"><span>附带最近 5 分钟系统网络日志</span></label><p class="field-help">日志用于查看最近 5 分钟的系统网络事件。读取结果和权限错误会保存在“原始信息”；日志中可能包含网络名称和地址。</p></div><div class="dialog-footer"><button id="settings-done">保存设置</button></div></dialog>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>
 </body></html>

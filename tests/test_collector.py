@@ -1,9 +1,10 @@
 import os
+import subprocess
 import sys
 import time
 import unittest
 from unittest.mock import patch
-from netlens.collector import (clean_text, validate_targets, validate_proxy, parse_proxy,
+from netlens.collector import (clean_text, validate_targets, validate_proxy, parse_proxy, detect_local_proxies,
                                parse_route, parse_dns_lookup, parse_vpn_services, proxy_from_system, classify_probe, run_command, probe, collect)
 
 
@@ -16,8 +17,58 @@ class CollectorTests(unittest.TestCase):
                 validate_targets([value])
         with self.assertRaises(ValueError):
             validate_targets([])
+        targets = [f'https://site{i}.example/' for i in range(6)]
+        self.assertEqual(validate_targets(targets), targets)
         with self.assertRaises(ValueError):
-            validate_targets(['https://x.com'] * 4)
+            validate_targets(targets + ['https://another.example/'])
+        self.assertEqual(validate_targets(), ['https://www.baidu.com/', 'https://www.apple.com/',
+                                             'https://github.com/', 'https://www.google.com/', 'https://chatgpt.com/'])
+
+    def test_proxy_detection_separates_configured_proxies_and_local_listeners(self):
+        config = 'HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7897\n'
+        sockets = '127.0.0.1:7897\n127.0.0.1:7890\n[::1]:7891\n*:1080\n10.1.2.3:6152\n127.0.0.1:9999'
+        with patch('netlens.collector.run_command', side_effect=[
+            dict(status='ok', output=config), dict(status='ok', output=sockets)
+        ]) as command:
+            detected = detect_local_proxies()
+        self.assertEqual(detected['system_status'], 'ok')
+        self.assertEqual(detected['system'], ['http://127.0.0.1:7897'])
+        self.assertEqual(detected['listeners'], ['http://127.0.0.1:7890', 'socks5h://[::1]:7891', 'socks5h://localhost:1080'])
+        self.assertEqual([call.args[0][2] for call in command.call_args_list],
+                         [['/usr/sbin/scutil', '--proxy'], ['/usr/sbin/netstat', '-anv', '-p', 'tcp']])
+
+    def test_detection_distinguishes_empty_unsupported_and_unreadable_system_config(self):
+        for value, status, expected in [
+            ('', 'ok', 'ok'),
+            ('ProxyAutoConfigEnable : 1', 'ok', 'unsupported'),
+            ('HTTPEnable : 1\nHTTPProxy : remote.example\nHTTPPort : 1080', 'ok', 'unsupported'),
+            ('HTTPSProxy : 127.0.0.1', 'unknown', 'unknown')
+        ]:
+            with self.subTest(expected=expected), patch('netlens.collector.run_command', side_effect=[
+                dict(status=status, output=value), dict(status='unknown', output='')
+            ]):
+                self.assertEqual(detect_local_proxies(), dict(system=[], listeners=[], system_status=expected))
+
+    def test_collect_six_targets_auto_follows_only_current_system_configuration(self):
+        targets = [f'https://site{i}.example/' for i in range(6)]
+        for port in (None, 7897, 6152):
+            with self.subTest(port=port):
+                def fake_command(args, *, stdout, **kwargs):
+                    if args == ['/usr/sbin/scutil', '--proxy'] and port is not None:
+                        stdout.write(f'HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : {port}\n'.encode())
+                    elif args == ['/usr/sbin/netstat', '-anv', '-p', 'tcp']:
+                        stdout.write(b'tcp4 0 0 127.0.0.1.7890 *.* LISTEN\n')
+                    elif args[0] == '/usr/bin/curl':
+                        stdout.write(b'200\t0.1')
+                    return subprocess.CompletedProcess(args, 0)
+
+                with patch('netlens.collector.subprocess.run', side_effect=fake_command), \
+                     patch('netlens.proxy_runtime.collect_proxy_runtime', return_value={'clients': []}):
+                    data = collect(targets)
+                direct = [p['target'] for p in data['probes'] if p['route'] == 'no_explicit_proxy']
+                explicit = [(p['target'], p['proxy_address']) for p in data['probes'] if p['route'] == 'explicit_proxy']
+                self.assertEqual(direct, targets)
+                self.assertEqual(explicit, [(t, f'http://127.0.0.1:{port}') for t in targets] if port else [])
 
     def test_proxy_validation(self):
         for good in ['http://127.0.0.1:7890', 'socks5h://localhost:7891', 'http://[::1]:8888']:
@@ -76,6 +127,75 @@ class CollectorTests(unittest.TestCase):
         self.assertNotIn('ordinary_process', result['output'])
         self.assertEqual(result['status'], 'ok')
         self.assertLess(len(result['output']), 200)
+
+    def test_process_filter_ignores_appex_and_keeps_clash_core(self):
+        paths = ['11 /Applications/Stash.app/PlugIns/StashWidgetExtension.appex/StashWidgetExtension',
+                 '12 /Applications/Stash.app/PlugIns/StashIntents.appex/StashIntents',
+                 '13 /opt/cores/verge-mihomo', '14 /Applications/Clash Verge.app/Contents/MacOS/clash-verge']
+        result = run_command(('processes', '进程', [sys.executable, '-c', 'print(' + repr('\n'.join(paths)) + ')']))
+        self.assertEqual(result['output'].splitlines(), paths[2:])
+
+    def test_collect_merges_listeners_without_recording_active_connections(self):
+        tcp_table = ('tcp4 0 0 127.0.0.1.7897 *.* LISTEN 0 0 verge-mihomo:3366\n'
+                     'tcp6 0 0 [::1].7897 *.* LISTEN\n'
+                     'tcp6 0 0 ::1.7897 *.* LISTEN\n'
+                     'tcp46 0 0 *.7897 *.* LISTEN\n'
+                     'udp4 0 0 *.5555 *.* LISTEN\n'
+                     + 'tcp4 0 0 192.0.2.1.8888 203.0.113.1.443 ESTABLISHED\n' * 600)
+
+        def fake_command(args, *, stdout, **kwargs):
+            if args == ['/usr/sbin/netstat', '-anv', '-p', 'tcp']:
+                stdout.write(tcp_table.encode())
+            elif args[0] == '/usr/sbin/lsof':
+                stdout.write(b'p100\ncother\nn*:7897\nn127.0.0.1:9000\n')
+            elif args[0] == '/usr/bin/curl':
+                stdout.write(b'200\t0.1')
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch('netlens.collector.subprocess.run', side_effect=fake_command), \
+             patch('netlens.proxy_runtime.collect_proxy_runtime', return_value={'clients': []}):
+            data = collect(['https://example.test/'])
+        self.assertEqual(data['fingerprint']['TCP 监听地址'],
+                         sorted(['127.0.0.1:7897', '[::1]:7897', '*:7897', '127.0.0.1:9000']))
+        fact = next(f for f in data['facts'] if f['id'] == 'listeners')
+        self.assertEqual((fact['value'], fact['level']), ('4 个地址 / 端口', 'ok'))
+        output = next(e['output'] for e in data['evidence'] if e['id'] == 'netstat_listeners')
+        self.assertEqual(set(output.splitlines()), {'127.0.0.1:7897', '[::1]:7897', '*:7897'})
+
+    def test_partial_netstat_with_zero_exit_status_keeps_positive_evidence_only(self):
+        script = ('import sys; print("tcp4 0 0 *.9000 *.* LISTEN"); '
+                  'print("netstat: sysctl: Operation not permitted", file=sys.stderr)')
+        result = run_command(('netstat_listeners', '系统监听', [sys.executable, '-c', script]))
+        self.assertEqual((result['status'], result['output']), ('unknown', '*:9000'))
+
+    def test_manual_proxy_mismatch_is_visible_in_sample_and_ai_report(self):
+        from netlens.report import share_preview
+        system = 'http://127.0.0.1:7897'
+        manual = 'http://127.0.0.1:7890'
+        for system_enabled, extra, expected in [(True, manual, True), (True, system, False),
+                                                (True, '', False), (False, manual, False)]:
+            with self.subTest(system_enabled=system_enabled, extra=extra):
+                def fake_command(args, *, stdout, **kwargs):
+                    if args[-1] == '--proxy' and system_enabled:
+                        stdout.write(b'HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7897\n')
+                    elif args[0] == '/usr/bin/curl':
+                        stdout.write(b'200\t0.1')
+                    return subprocess.CompletedProcess(args, 0)
+
+                with patch('netlens.collector.subprocess.run', side_effect=fake_command), \
+                     patch('netlens.proxy_runtime.collect_proxy_runtime', return_value={'clients': []}):
+                    data = collect(['https://private.example/'], extra_proxy=extra)
+                findings = [f for f in data['findings'] if '手动对照代理' in f['title']]
+                self.assertEqual(len(findings), int(expected))
+                tested, = [p for p in data['probes'] if p['route'] == 'explicit_proxy']
+                self.assertEqual(tested['proxy_address'], extra or system)
+                if expected:
+                    self.assertIn(manual, findings[0]['evidence'])
+                    self.assertIn(system, findings[0]['evidence'])
+                    self.assertIn('清空「对照代理」', findings[0]['next_step'])
+                text = share_preview({'samples': [data]})['ai_chat_text']
+                self.assertEqual('手动对照代理（与当前系统代理不同）' in text, expected)
+                self.assertNotIn('private.example', text)
 
     def test_incomplete_interface_and_route_outputs_are_unknown(self):
         for key in ['interfaces', 'routes']:

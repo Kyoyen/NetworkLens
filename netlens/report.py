@@ -457,6 +457,9 @@ def _prepare_share(data, options=None):
                 allowed.update({'detail', 'label'})
             p = {k: v for k, v in probe.items() if k in allowed}
             p['label'] = '通过本机代理' if probe['route'] == 'explicit_proxy' else '未额外指定代理'
+            if probe['route'] == 'explicit_proxy' and probe.get('proxy_differs_from_system') is True:
+                p['label'] = '手动对照代理（与当前系统代理不同）'
+                p['proxy_differs_from_system'] = True
             shared['probes'].append(p)
         shared['fingerprint'] = {k: v for k, v in sample.get('fingerprint', {}).items() if k in _FINGERPRINT_FIELDS}
         for service in shared['fingerprint'].get('系统 VPN 服务', []):
@@ -677,6 +680,8 @@ def _chat_probes(samples, events, budget):
         rows = []
         for p in probes:
             route = {'explicit_proxy': '指定代理', 'no_explicit_proxy': '未指定代理'}.get(p.get('route'), '未知路径')
+            if p.get('proxy_differs_from_system'):
+                route = p['label']
             category, reachable = probe_outcome(p, sample.get('evidence', []))
             states[(p.get('target'), route)] = (p.get('http_code'), category, reachable)
             rows.append(' | '.join(_chat_value(x) for x in (sample['timestamp'], p.get('target'), route,

@@ -19,6 +19,9 @@ def sample(**_):
 class ManagerTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        detector = patch('netlens.manager.detect_local_proxies', return_value=dict(system=[], listeners=[], system_status='ok'))
+        self.detector = detector.start()
+        self.addCleanup(detector.stop)
         self.m = Manager(self.temp.name, sample)
     def tearDown(self):
         self.m.close(); self.temp.cleanup()
@@ -40,6 +43,28 @@ class ManagerTest(unittest.TestCase):
         data=self.m.history(sid)
         self.assertEqual(len(data['samples']),1)
         self.assertEqual(len(data['warnings']),1)
+
+    def test_proxy_detection_cached_between_polls_and_refreshed_after_expiry(self):
+        with patch('netlens.manager.time.monotonic', return_value=100) as clock:
+            self.detector.return_value['listeners'] = ['http://127.0.0.1:7897']
+            self.m.state()['detected_proxies']['listeners'].clear()
+            clock.return_value = 103
+            self.assertEqual(self.m.state()['detected_proxies']['listeners'], ['http://127.0.0.1:7897'])
+            self.detector.assert_called_once()
+            clock.return_value = 104
+            self.detector.return_value = dict(system=['http://127.0.0.1:6152'], listeners=[], system_status='ok')
+            self.assertEqual(self.m.state()['detected_proxies'], self.detector.return_value)
+            self.assertEqual(self.detector.call_count, 2)
+
+    def test_preferences_accept_six_targets_and_preserve_saved_three(self):
+        targets = [f'https://site{i}.example/' for i in range(6)]
+        for size in (3, 6):
+            with self.subTest(size=size):
+                self.m.set_prefs({'targets': targets[:size]})
+                reloaded = Manager(self.temp.name, sample)
+                self.assertEqual(reloaded.state()['prefs']['targets'], targets[:size])
+        with self.assertRaises(ValueError):
+            self.m.set_prefs({'targets': targets + ['https://another.example/']})
 
     def test_session_diagnosis_uses_rounds_and_notes_outside_state_window(self):
         first = sample()

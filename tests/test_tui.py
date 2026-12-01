@@ -70,6 +70,25 @@ class TUITest(unittest.TestCase):
         self.manager.export.assert_not_called()
         self.assertIn("先按 C", self.ui.notice)
 
+    def test_sixth_target_and_settings_after_it_are_editable(self):
+        self.assertEqual(self.ui.options["targets"], [
+            "https://www.baidu.com/", "https://www.apple.com/", "https://github.com/",
+            "https://www.google.com/", "https://chatgpt.com/"])
+        self.ui.action("4", {})
+        for _ in range(5):
+            self.ui.action(curses.KEY_DOWN, {})
+        self.assertEqual(self.ui.settings()[self.ui.setting][0], "目标 6")
+        with patch.object(self.ui, "prompt", side_effect=["https://sixth.test/", "http://localhost:7897", "45", "300"]):
+            for _ in range(4):
+                self.ui.action("\n", {})
+                self.ui.action(curses.KEY_DOWN, {})
+        self.ui.action("\n", {})
+        self.assertEqual(self.ui.options["targets"][-1], "https://sixth.test/")
+        self.assertEqual(len(self.ui.options["targets"]), 6)
+        self.assertEqual(self.ui.options["extra_proxy"], "http://localhost:7897")
+        self.assertEqual((self.ui.options["interval"], self.ui.options["duration"]), (45, 300))
+        self.assertTrue(self.ui.options["include_logs"])
+
     def test_export_uses_selected_history_and_checks_its_samples(self):
         self.ui.history_id = "old"
         self.ui.history_data = dict(samples=[])

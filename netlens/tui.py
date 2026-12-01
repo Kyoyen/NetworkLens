@@ -15,9 +15,11 @@ import unicodedata
 from typing import Any
 from urllib.parse import urlsplit
 
+from .collector import DEFAULT_TARGETS, MAX_TARGETS
+
 
 DEFAULT_OPTIONS = {
-    "targets": ["https://www.apple.com/", "https://www.baidu.com/", "https://chatgpt.com/"],
+    "targets": DEFAULT_TARGETS,
     "extra_proxy": "", "interval": 30, "duration": 600, "include_logs": False,
 }
 LEVEL_NAMES = {"ok": "完成", "warn": "需留意", "error": "异常", "unknown": "未确定"}
@@ -331,13 +333,13 @@ class TerminalUI:
                 add(explanation)
         elif self.page == 4:
             add("检查设置", bold=True)
-            add("上下键选择，Enter 修改。设置仅本次运行有效，影响下一次检查。")
+            add(f"上下键选择，Enter 修改。最多 {MAX_TARGETS} 个网址，设置将在下次检查时使用。")
             add()
             for index, (label, value) in enumerate(self.settings()):
                 add(("> " if index == self.setting else "  ") + label + "：" + str(value), "ok" if index == self.setting else "", index == self.setting)
             add()
             add("常用间隔：15 / 30 / 60 秒；时长：300（5 分钟）/ 600（10 分钟）/ 1800（30 分钟）。")
-            add("本机代理选填，例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891。只接受回环地址和端口，不填账户密码；空白时自动读取系统中可识别的本机代理。")
+            add("本机代理留空时自动跟随系统。手动对照请填写代理软件显示的本机 HTTP 或 SOCKS5 地址和端口。")
             add("系统日志默认关闭。打开后尝试读取最近 5 分钟的网络日志；可能因权限而缺失。导出后请检查再分享。")
             add("目标会收到检查请求；网址不能包含账户、查询参数或片段。耗时检查不会并发堆积。")
         elif self.page == 5:
@@ -474,8 +476,8 @@ class TerminalUI:
         return result
 
     def settings(self) -> list[tuple[str, str]]:
-        targets = self.options["targets"] + [""] * 3
-        return [(f"目标 {i + 1}", targets[i] or "（不检查）") for i in range(3)] + [
+        targets = self.options["targets"] + [""] * MAX_TARGETS
+        return [(f"目标 {i + 1}", targets[i] or "（不检查）") for i in range(MAX_TARGETS)] + [
             ("本机代理", self.options["extra_proxy"] or "（自动识别）"),
             ("观察间隔（秒）", str(self.options["interval"])),
             ("观察时长（秒）", str(self.options["duration"])),
@@ -569,15 +571,15 @@ class TerminalUI:
 
     def edit(self):
         index = self.setting
-        if index == 6:
+        if index == MAX_TARGETS + 3:
             self.options["include_logs"] = not self.options["include_logs"]
             return
-        targets = (self.options["targets"] + [""] * 3)[:3]
-        initial = targets[index] if index < 3 else str(self.options[["extra_proxy", "interval", "duration"][index - 3]])
+        targets = (self.options["targets"] + [""] * MAX_TARGETS)[:MAX_TARGETS]
+        initial = targets[index] if index < MAX_TARGETS else str(self.options[["extra_proxy", "interval", "duration"][index - MAX_TARGETS]])
         value = self.prompt(self.settings()[index][0], initial)
         if value is None:
             return
-        if index < 3:
+        if index < MAX_TARGETS:
             if value:
                 parsed = urlsplit(value)
                 if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -586,7 +588,7 @@ class TerminalUI:
             if not any(targets):
                 raise ValueError("至少保留一个检查目标。")
             self.options["targets"] = [v for v in targets if v]
-        elif index == 3:
+        elif index == MAX_TARGETS:
             if value:
                 parsed = urlsplit(value)
                 if parsed.scheme not in ("http", "socks5h") or parsed.hostname not in ("127.0.0.1", "localhost", "::1") or not parsed.port or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
@@ -594,10 +596,10 @@ class TerminalUI:
             self.options["extra_proxy"] = value
         else:
             number = int(value)
-            low, high = (15, 300) if index == 4 else (60, 3600)
+            low, high = (15, 300) if index == MAX_TARGETS + 1 else (60, 3600)
             if not low <= number <= high:
                 raise ValueError(f"请输入 {low}–{high} 秒。")
-            self.options["interval" if index == 4 else "duration"] = number
+            self.options["interval" if index == MAX_TARGETS + 1 else "duration"] = number
         self.notice = "设置已更新，仅在本次运行有效；下一次检查将采用新设置。"
 
     def exported(self, path: Any):
@@ -931,7 +933,7 @@ class TerminalUI:
                 self.offset = max(0, self.offset - 1)
         elif key in (curses.KEY_DOWN, "j"):
             if self.page == 4:
-                self.setting = min(6, self.setting + 1)
+                self.setting = min(len(self.settings()) - 1, self.setting + 1)
                 if self.screen.getmaxyx()[0] < 22:
                     self.offset += 1
             else:

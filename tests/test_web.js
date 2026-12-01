@@ -17,6 +17,10 @@ assert.match(sandbox.search('网页能打开，App却连不上')[0].title,/网�
 assert.match(sandbox.search('App')[0].title,/网页能打开/);
 const queries=JSON.parse(execFileSync('python3',['-c','import json; from netlens.diagnosis import RECIPES; print(json.dumps(sorted(set(r[-1] for r in RECIPES.values()) | {"App", "检查范围", "代理"})))'],{cwd:root,encoding:'utf8'}));
 for(const query of queries)assert(sandbox.search(query).length>0,`diagnostic help query has no match: ${query}`);
+for(const [query,expected] of [
+ ['只读 检查范围',/3 秒.*6 秒.*1 MiB/], ['1MiB 检查范围',/浏览器的 Cookie/],
+ ['默认隐藏 节点',/连接快照/], ['端口识别',/选择前不会自动/], ['手动对照代理',/恢复自动跟随/],
+])assert(sandbox.search(query).some(article=>expected.test(article.paras.join(' '))),query);
 const valid=(targets='https://example.com/',extra_proxy='')=>sandbox.validateSettings({targets,extra_proxy});
 for(const proxy of ['', 'http://127.0.0.1:7890','http://localhost:80','socks5h://127.0.0.1:7891','socks5h://[::1]:1080'])assert.equal(valid(undefined,proxy).extra_proxy,proxy);
 for(const proxy of ['socks5://127.0.0.1:7891','http://127.1:7890','http://127.00.0.1:7890','http://example.com:7890','http://192.168.1.1:7890','http://127.0.0.1','http://127.0.0.1:0','http://127.0.0.1:65536','http://user:pass@127.0.0.1:7890','http://127.0.0.1:7890/path'])assert.throws(()=>valid(undefined,proxy),e=>e.field==='extra-proxy',proxy);
@@ -27,7 +31,7 @@ assert(sandbox.evidenceMatches(e,'example.com',true));assert(sandbox.evidenceMat
 vm.runInContext(section('  function shareActionAllowed(', '  function shareSource()'),sandbox);
 for(const kind of ['search','question','agent','support'])assert.equal(sandbox.shareActionAllowed(null,true,kind),false);
 assert.equal(sandbox.shareActionAllowed({review_id:'r1'},false,'search'),true);
-for(const kind of ['question','agent','support']){
+for(const kind of ['ai','question','agent','support']){
  assert.equal(sandbox.shareActionAllowed({review_id:'r1'},false,kind),false);
  assert.equal(sandbox.shareActionAllowed({review_id:'r1'},true,kind),true);
 }
@@ -38,7 +42,7 @@ const elements=new Map();sandbox.$=id=>{if(!elements.has(id))elements.set(id,{va
 sandbox.sharePreview={review_id:'old'};sandbox.shareSession='old';sandbox.shareGeneration=1;sandbox.shareGenerating=true;
 vm.runInContext(section('  function invalidateShare(){','  function renderShareControls(){'),sandbox);sandbox.invalidateShare();
 assert.equal(sandbox.sharePreview,null);assert.equal(sandbox.shareSession,'');assert.equal(sandbox.shareGeneration,2);assert.equal(sandbox.$('share-reviewed').checked,false);
-for(const id of ['share-search-text','share-question-text','share-agent-text','share-preview-text'])assert.equal(sandbox.$(id).value,'');
+for(const id of ['share-ai-text','share-search-text','share-question-text','share-agent-text','share-preview-text'])assert.equal(sandbox.$(id).value,'');
 for(const query of ['隐私','订阅','交给Agent'])assert(sandbox.search(query).length>0,query);
 assert(!source.includes('/api/export?session='),'sharing must export reviewed snapshot, not live session');
 assert(!source.includes('issueSearchTerms'),'issue cards must not copy raw domains into searches');
@@ -77,7 +81,7 @@ sandbox.renderProxyRuntime({clients:[unavailable,...grouped.inactive]});
 const rendered=sandbox.$('runtime-clients').children;
 assert.equal(rendered.filter(n=>n.cls==='runtime-client').length,1);
 const inactive=rendered.find(n=>n.cls==='runtime-inactive');
-assert.equal(inactive.tag,'details');assert.equal(inactive.open,false);
+assert.equal(inactive.tag,'section');
 assert.equal(inactive.children[0].text,'未运行的代理软件（2）：Stash、Shadowrocket');
 const visibleText=JSON.stringify(rendered);
 assert.equal(visibleText.match(/接口没有响应/g).length,1);
@@ -89,17 +93,71 @@ const unknownRendered=sandbox.$('runtime-clients').children;
 assert.match(JSON.stringify(unknownRendered.find(n=>n.cls==='runtime-client')),/无法确认运行状态/);
 const inactiveUnknownCheck=unknownRendered.find(n=>n.cls==='runtime-inactive');
 assert.equal(inactiveUnknownCheck.children[0].text,'未运行的代理软件（2）：Stash、Shadowrocket');
-vm.runInContext(section('  function isFakeIP(', '  function renderProbes(')+section('  function systemProxySuggestion(', '  function validateSettingsDialog('),sandbox);
+vm.runInContext(section('  function isFakeIP(', '  function renderProbes(')+section('  function proxyChoiceState(', '  function validateSettingsDialog('),sandbox);
 for(const address of ['198.18.0.0','198.19.255.255'])assert(sandbox.isFakeIP(address));
 for(const address of ['198.17.255.255','198.20.0.0','198.18.0.256',''])assert(!sandbox.isFakeIP(address));
-assert.equal(sandbox.systemProxySuggestion({probes:[{proxy_source:'system',proxy_address:'http://127.0.0.1:7897'}]}),'http://127.0.0.1:7897');
-assert.equal(sandbox.systemProxySuggestion({fingerprint:{系统代理:{HTTPEnable:'1',HTTPProxy:'example.com',HTTPPort:'80',SOCKSEnable:'1',SOCKSProxy:'::1',SOCKSPort:'1080'}}}),'socks5h://[::1]:1080');
-assert.equal(sandbox.systemProxySuggestion({probes:[{proxy_source:'manual',proxy_address:'http://127.0.0.1:7897'}]}),'');
-
+const detected={system_status:'ok',system:['http://127.0.0.1:7897'],listeners:['socks5h://[::1]:1080']};
+assert.match(sandbox.proxyChoiceState(detected,'').summary,/自动跟随系统代理（已识别 127.0.0.1:7897）/);
+assert.equal(sandbox.proxyChoiceState(detected,'').trial,'');
+const listenerOnly={...detected,system:[]};
+assert.equal(sandbox.proxyChoiceState(listenerOnly,'').trial,detected.listeners[0]);
+assert.match(sandbox.proxyChoiceState({system_status:'ok'},'').summary,/未启用系统代理/);
+assert.match(sandbox.proxyChoiceState({system_status:'unknown'},'').summary,/未能读取/);
+assert.match(sandbox.proxyChoiceState({system_status:'unsupported'},'').summary,/不支持对照/);
+assert.match(sandbox.proxyChoiceState(detected,'http://localhost:8888').summary,/手动指定 http:\/\/localhost:8888/);
+assert.match(sandbox.proxyChoiceState(detected,'http://127.0.0.1:7890').mismatch,/与系统代理不同.*127\.0\.0\.1:7897/);
+for(const manual of ['',detected.system[0],detected.system[0]+'/'])assert.equal(sandbox.proxyChoiceState(detected,manual).mismatch,'');
+assert.equal(sandbox.proxyChoiceState({system_status:'unknown'},'http://localhost:8888').mismatch,'');
+assert.match(sandbox.proxyChoiceState(detected,'http://name:secret@example.com').summary,/^手动地址待校验$/);
+assert.equal(sandbox.proxyChoiceState({system:['http://example.com:9000']},'').system.length,0);
+{
+ const proxyElements=new Map();
+ const proxySandbox={
+   URL, list:sandbox.list, state:{detected_proxies:listenerOnly}, pending:false,
+   validateProxy:sandbox.validateProxy, editedPrefs:new Set(), clearQuickError(){},
+   el(tag,cls,text){return {text,addEventListener(event,handler){this[event]=handler;}};},
+   $(id){
+     if(!proxyElements.has(id))proxyElements.set(id,{
+       value:'',dataset:{},children:[],focus(){},setAttribute(key,value){this[key]=value;},
+       addEventListener(event,handler){this[event]=handler;},replaceChildren(...children){this.children=children;},
+     });
+     return proxyElements.get(id);
+   }
+ };
+ vm.runInNewContext(section('  function proxyChoiceState(', '  function validateSettingsDialog('),proxySandbox);
+ vm.runInNewContext(section("  $('extra-proxy').addEventListener('input'", "  document.querySelectorAll('[data-probe-filter]').forEach(button=>button.addEventListener"),proxySandbox);
+ proxySandbox.$('proxy-editor').hidden=true;
+ proxySandbox.renderProxyControls();
+ assert.equal(proxySandbox.$('extra-proxy').value,'');
+ assert.equal(proxySandbox.$('try-listener').hidden,false);
+ proxySandbox.$('try-listener').click();
+ assert.equal(proxySandbox.$('extra-proxy').value,detected.listeners[0]);
+ proxySandbox.$('proxy-auto').click();
+ assert.equal(proxySandbox.$('extra-proxy').value,'');
+ proxySandbox.$('proxy-toggle').click();
+ assert.equal(proxySandbox.$('proxy-editor').hidden,false);
+ proxySandbox.$('proxy-choices').children[0].click();
+ assert.equal(proxySandbox.$('proxy-editor').hidden,true);
+ assert.equal(proxySandbox.$('extra-proxy').value,detected.listeners[0]);
+ assert.equal(proxySandbox.$('try-listener').hidden,true);
+ proxySandbox.state.detected_proxies=detected;
+ proxySandbox.renderProxyControls();
+ assert.equal(proxySandbox.$('extra-proxy').value,detected.listeners[0]);
+ assert.equal(proxySandbox.$('proxy-mismatch').hidden,false);
+ proxySandbox.$('proxy-follow').click();
+ assert.equal(proxySandbox.$('extra-proxy').value,'');
+ assert.equal(proxySandbox.$('proxy-mismatch').hidden,true);
+ assert.match(proxySandbox.$('proxy-status').textContent,/自动跟随系统代理（已识别 127.0.0.1:7897）/);
+ assert(proxySandbox.editedPrefs.has('extra-proxy'));
+}
 vm.runInContext(section('  function targetLines(', '  function setBulkEditor(')+section('  function systemKpis(', '  let lastKpiKey='),sandbox);
 assert.equal(sandbox.targetsWithDraft('https://apple.com/path',' baidu.com '),'https://apple.com/path\nhttps://baidu.com');
 assert.equal(sandbox.targetsWithDraft('','http://localhost:8080/status'),'http://localhost:8080/status');
-assert.throws(()=>sandbox.targetsWithDraft('https://one.test/\nhttps://two.test/\nhttps://three.test/','four.test'),e=>e.field==='targets');
+const sixTargets=Array.from({length:6},(_,i)=>`https://site${i+1}.test/`);
+assert.equal(sandbox.targetsWithDraft(sixTargets.slice(0,5).join('\n'),sixTargets[5]),sixTargets.join('\n'));
+assert.equal(valid(sixTargets.join('\n')).targets.length,6);
+assert.throws(()=>valid([...sixTargets,'https://seventh.test/'].join('\n')),e=>e.field==='targets');
+assert.throws(()=>sandbox.targetsWithDraft(sixTargets.join('\n'),'seventh.test'),e=>e.field==='targets');
 for(const target of ['https://user:pass@example.com/','site.test/?token=abc','site.test/#x','ftp://site.test','one.test\ntwo.test']){
  assert.throws(()=>sandbox.targetsWithDraft('',target),e=>e.field==='target-add-input'&&!e.message.includes(target));
 }
@@ -189,7 +247,7 @@ vm.runInContext(section('  function snapshotChanges(', '  function renderSampleC
    explanation:'重新查询',gui_steps:['打开设置'],commands:[{cmd:'示例命令',needs_admin:true,note:'刷新缓存'}],undo:'恢复原值',verify:'重新检查'}]});
  assert.equal(test.$('snapshot-note').textContent,'单次快照');
  const card=test.$('repair-options').children[0],body=card.children[1];
- assert.equal(card.open,true);assert.equal(test.$('repair-section').classList.hidden,false);
+ assert.equal(card.tag,'article');assert.equal(test.$('repair-section').classList.hidden,false);
  for(const value of ['风险：低','解析失败','重新查询','打开设置','需要管理员密码','恢复原值','重新检查'])assert(JSON.stringify(card).includes(value),value);
  const row=body.children.find(node=>node.cls==='repair-command');
  row.children.find(node=>node.tag==='button').click();
@@ -215,7 +273,7 @@ sandbox.$('targets').value='https://edited.example/';
 for(const id of ['interval','timeline-interval','duration','timeline-duration']){
  const select=sandbox.$(id);select.options=[];select.append=option=>select.options.push(option);
 }
-vm.runInContext(section('  function restorePrefs(', '  function systemProxySuggestion('),sandbox);
+vm.runInContext(section('  function restorePrefs(', '  function proxyChoiceState('),sandbox);
 sandbox.restorePrefs({targets:['https://saved.example/'],extra_proxy:'http://localhost:7890',include_logs:true,interval:45,duration:720});
 assert.equal(sandbox.$('targets').value,'https://edited.example/');
 assert.equal(sandbox.$('extra-proxy').value,'http://localhost:7890');
@@ -236,6 +294,15 @@ assert(sandbox.recordDeletionBlocked(record,{session_id:'running',busy:true}));
 assert(!sandbox.recordDeletionBlocked(record,{session_id:'running'}));
 assert(!sandbox.recordDeletionBlocked(record,{session_id:'other',monitoring:true,busy:true}));
 const html=fs.readFileSync(path.join(root,'netlens/web/index.html'),'utf8');
+assert.deepEqual(html.match(/<textarea id="targets"[^>]*>([\s\S]*?)<\/textarea>/)[1].trim().split('\n'),[
+ 'https://www.baidu.com/','https://www.apple.com/','https://github.com/','https://www.google.com/','https://chatgpt.com/',
+]);
+assert.match(html,/<div id="proxy-editor"[^>]*\bhidden>/);
+assert.doesNotMatch(html,/<input id="extra-proxy"[^>]*7890/);
+assert.match(html,/<button[^>]*data-view="evidence"[^>]*>查看完整配置与原始信息<\/button>/);
+assert.doesNotMatch(html,/<details\b/i);
+assert.doesNotMatch(source.replace(section('  function renderHelp()', '  renderHelp();renderTargetScope();'),''),/el\(['"]details['"]/);
+assert.match(section('  function renderHelp()', '  renderHelp();renderTargetScope();'),/el\('details','guide-topic'\)/);
 const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);assert.equal(ids.length,new Set(ids).size);
 for(const m of source.matchAll(/\$\('([^']+)'\)/g))assert(ids.includes(m[1]),`missing DOM ID: ${m[1]}`);
 for(const field of ['software','mode','node','rule'])assert(ids.includes(`manual-proxy-${field}`));
@@ -270,7 +337,26 @@ async function testSingleSiteRecheck(){
  assert.equal(sandbox.$('targets').value,targets.join('\n'));
 }
 
-testSingleSiteRecheck().then(()=>{
+async function testRestoreAutomaticProxy(){
+ const saved='http://127.0.0.1:7890',requests=[];
+ const test={state:{prefs:{extra_proxy:saved}},selection:saved};
+ test.selectProxy=value=>{test.selection=value;};
+ let success=false;
+ test.action=async(path,body)=>{requests.push([path,JSON.parse(JSON.stringify(body))]);return success;};
+ vm.runInNewContext(section('  async function followSystemProxy()', '  function renderProxyControls()'),test);
+ await test.followSystemProxy();
+ assert.equal(test.selection,saved);
+ success=true;
+ await test.followSystemProxy();
+ assert.equal(test.selection,'');
+ assert.deepEqual(requests,Array(2).fill(['/api/prefs',{extra_proxy:''}]));
+ test.state.prefs.extra_proxy='';
+ test.selection=saved;
+ await test.followSystemProxy();
+ assert.equal(test.selection,'');assert.equal(requests.length,2);
+}
+
+Promise.all([testSingleSiteRecheck(),testRestoreAutomaticProxy()]).then(()=>{
  console.log(`Web checks passed: atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation and restoration, credential blocking, evidence filtering, sharing review gates and proxy option, stale preview rejection, inactive and unknown proxy rendering, single-site recheck, Fake-IP and system proxy detection, controlled clipboard fields, sample comparison, evidence categories, active record protection, DOM IDs, target entry and limits, system KPI values and fallbacks, probe filters and cumulative timing.`);
 }).catch(err=>{
  console.error(err);

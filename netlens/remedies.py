@@ -29,11 +29,31 @@ def _loopback(host):
 
 
 def _local_port(address):
+    if not isinstance(address, str):
+        return None
     try:
         parsed = urlsplit(address if '://' in address else '//' + address)
         return parsed.port if _loopback(parsed.hostname) else None
     except ValueError:
         return None
+
+
+def _responding_proxy_ports(probes, test_address):
+    """返回收到过 HTTP 响应的本机端口；旧记录端口不明时返回 None。"""
+    ports = set()
+    for probe in probes:
+        if probe.get('route') != 'explicit_proxy' or int(probe.get('http_code') or 0) <= 0:
+            continue
+        address = probe.get('proxy_address')
+        if not address:
+            label = probe.get('label')
+            match = re.fullmatch(r'(?:指定本机代理 |通过本机代理（(?:手动填写|系统设置)）)(\S+)', label) if isinstance(label, str) else None
+            address = match[1] if match else test_address
+        port = _local_port(address)
+        if not port:
+            return None
+        ports.add(port)
+    return ports
 
 
 def _listener_ports(addresses):
@@ -67,7 +87,9 @@ def remedies(sample, session=None):
                            commands=commands, risk=risk, undo=undo, verify=verify, explanation=impact))
 
     ports = _listener_ports(fingerprint.get('TCP 监听地址'))
-    if not read_ok('listeners') or facts.get('listeners', {}).get('level') == 'unknown':
+    responding = _responding_proxy_ports(sample.get('probes') or [], facts.get('proxy_test', {}).get('value'))
+    listener_source = 'netstat_listeners' if 'netstat_listeners' in by_id else 'listeners'
+    if not read_ok(listener_source) or facts.get('listeners', {}).get('level') == 'unknown':
         ports = None
     proxy = fingerprint.get('系统代理')
     if not isinstance(proxy, dict):
@@ -78,13 +100,14 @@ def remedies(sample, session=None):
         raw = str(proxy.get(protocol + 'Port', ''))
         if (ports is not None and read_ok('proxy') and str(proxy.get(protocol + 'Enable')) == '1'
                 and _loopback(proxy.get(protocol + 'Proxy')) and re.fullmatch(r'[0-9]{1,5}', raw)
-                and 0 < int(raw) <= 65535 and int(raw) not in ports):
+                and 0 < int(raw) <= 65535 and int(raw) not in ports
+                and responding is not None and int(raw) not in responding):
             stale.append(f'{protocol} 本机端口 {raw}')
             commands.append(_command(f'networksetup -set{option}state "Wi-Fi" off',
                                      _SERVICE + f'这会关闭该服务的 {protocol} 代理。', True))
     if stale:
         add('stale_system_proxy', '关闭残留的本机系统代理',
-            '系统代理已启用，当前用户可见的监听端口中未找到' + '、'.join(stale) + '。',
+            '系统代理已启用，监听列表中未找到' + '、'.join(stale) + '，本轮也未记录到这些端口返回的 HTTP 响应。',
             ['系统设置 → 网络 → 当前网络服务 → 详细信息 → 代理，记录原设置，再关闭上述代理开关。'],
             commands, '中', '重新打开代理软件让它重新设置，或手动恢复原开关。',
             '再次检查时，相应系统代理已关闭，或重新启动的代理已监听对应端口。',
@@ -129,7 +152,7 @@ def remedies(sample, session=None):
     # A failed command, truncated output, or an absent fingerprint alone cannot establish a missing route.
     missing_route = (interface == ''
                      and 'not in table' in route_record.get('error', '').lower())
-    direct_tcp = pairs and all(routes.get('no_explicit_proxy', (None,))[0] in ('tcp', 'timeout')
+    direct_tcp = pairs and not reachable_targets and all(routes.get('no_explicit_proxy', (None,))[0] in ('tcp', 'timeout')
                                for routes in pairs.values())
     if direct_tcp or missing_route:
         add('renew_network', '重新连接 Wi-Fi 并续租 DHCP',

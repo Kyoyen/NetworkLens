@@ -57,16 +57,20 @@
   function validateSettings(input){
     const targets=String(input.targets||'').split(/\n/).map(x=>x.trim()).filter(Boolean);
     const fail=(field,message)=>{const e=new Error(message);e.field=field;throw e;};
-    if(!targets.length||targets.length>3)fail('targets','请填写 1–3 个网站地址，每行一个。');
+    if(!targets.length||targets.length>6)fail('targets','请填写 1–6 个网站地址，每行一个。');
     targets.forEach(value=>{let u;try{u=new URL(value);}catch(_){fail('targets',`网站地址无法识别：${value}。请填写完整的 https:// 网址。`);}
       const authority=value.match(/^https?:\/\/([^/]+)/i)?.[1];
       if(value.length>512||/\s/.test(value)||!authority||!/^[A-Za-z0-9.\-:\[\]]+$/.test(authority)||!['http:','https:'].includes(u.protocol)||!u.hostname||u.username||u.password||u.search||u.hash||u.port==='0')fail('targets','网址须使用 http:// 或 https:// 和英文域名／IP 地址，请移除账号、空格、? 参数及 # 片段。');});
-    const proxy=String(input.extra_proxy||'').trim();
-    if(proxy){let u;try{u=new URL(proxy);}catch(_){fail('extra-proxy','本机代理地址无法识别，例如 http://127.0.0.1:7890。');}
+    return {...input,targets,extra_proxy:validateProxy(input.extra_proxy)};
+  }
+  function validateProxy(value){
+    const fail=message=>{const e=new Error(message);e.field='extra-proxy';throw e;};
+    const proxy=String(value||'').trim();
+    if(proxy){let u;try{u=new URL(proxy);}catch(_){fail('本机代理地址无法识别。请填写协议、本机地址和端口。');}
       const rawHost=proxy.match(/^[a-z0-9]+:\/\/(\[[^\]]+\]|[^:/?#]+):/i)?.[1]||'',host=rawHost.toLowerCase().replace(/^\[|\]$/g,''),ipv4=host.split('.'),local=host==='localhost'||host==='::1'||(ipv4.length===4&&ipv4[0]==='127'&&ipv4.every(v=>/^(0|[1-9]\d*)$/.test(v)&&Number(v)<=255)),port=proxy.match(/:(\d+)\/?$/)?.[1];
-      if(proxy.length>200||/\s/.test(proxy)||!['http:','socks5h:'].includes(u.protocol)||!local||!port||Number(port)<1||Number(port)>65535||u.username||u.password||!['','/'].includes(u.pathname)||u.search||u.hash)fail('extra-proxy','请填写本机 HTTP 或 SOCKS5H 地址，例如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:7891；须有端口，不能含账号或密码。');
+      if(proxy.length>200||/\s/.test(proxy)||!['http:','socks5h:'].includes(u.protocol)||!local||!port||Number(port)<1||Number(port)>65535||u.username||u.password||!['','/'].includes(u.pathname)||u.search||u.hash)fail('请使用 http:// 或 socks5h://，填写本机地址和端口，并移除账号和密码。');
     }
-    return {...input,targets,extra_proxy:proxy};
+    return proxy;
   }
   function options(){
     const draft=$('target-add-input').value.trim();
@@ -93,23 +97,74 @@
     }
     renderTargetScope();
   }
-  function systemProxySuggestion(current){
-    const validate=address=>{
-      try{return validateSettings({targets:'https://example.com/',extra_proxy:address}).extra_proxy;}catch(_){return '';}
+  function proxyChoiceState(detected,manual){
+    const localAddress=value=>{
+      try{return validateProxy(value);}catch(_){return '';}
     };
-    for(const probe of current?.probes||[]){
-      if(probe.proxy_source==='system'){
-        const address=validate(probe.proxy_address);if(address)return address;
+    const addresses=values=>[...new Set(list(values).map(localAddress).filter(Boolean))];
+    const system=addresses(detected?.system);
+    const listeners=addresses(detected?.listeners).filter(address=>!system.includes(address));
+    const manualAddress=localAddress(manual);
+    let mismatch='';
+    if(manualAddress){
+      const endpoint=address=>new URL(address).href.replace(/\/$/,'');
+      if(system.length&&!system.some(address=>endpoint(address)===endpoint(manualAddress))){
+        mismatch=`与系统代理不同（${system[0].split('://')[1]}）`;
+      }else if(!system.length&&detected?.system_status==='ok'){
+        mismatch='当前系统代理未启用';
       }
     }
-    const fields=current?.fingerprint?.['系统代理']||{};
-    for(const [type,scheme] of [['HTTPS','http'],['HTTP','http'],['SOCKS','socks5h']]){
-      if(String(fields[type+'Enable'])!=='1')continue;
-      const host=String(fields[type+'Proxy']||'');
-      const address=validate(`${scheme}://${host==='::1'?'[::1]':host}:${fields[type+'Port']||''}`);
-      if(address)return address;
+    let summary='正在读取系统设置…';
+    if(manual.trim())summary=manualAddress?`手动指定 ${manualAddress}`:'手动地址待校验';
+    else if(system.length)summary=`自动跟随系统代理（已识别 ${system[0].split('://')[1]}）`;
+    else if(detected?.system_status==='unsupported')summary='自动 · 当前系统代理配置不支持对照';
+    else if(detected?.system_status==='unknown')summary='自动 · 未能读取系统代理';
+    else if(detected)summary='自动 · 未启用系统代理';
+    return {system,listeners,summary,mismatch,trial:!manual.trim()&&!system.length?listeners[0]||'':''};
+  }
+  function setProxyEditor(open){
+    $('proxy-editor').hidden=!open;
+    $('proxy-toggle').setAttribute('aria-expanded',String(open));
+    $('proxy-toggle').textContent=open?'收起':'切换 / 手动指定';
+  }
+  function selectProxy(address){
+    $('extra-proxy').value=address;
+    editedPrefs.add('extra-proxy');
+    clearQuickError();
+    setProxyEditor(false);
+    renderProxyControls();
+    $('proxy-toggle').focus();
+  }
+  async function followSystemProxy(){
+    if(state.prefs?.extra_proxy){
+      if(!await action('/api/prefs',{extra_proxy:''},'已恢复自动跟随系统代理。'))return;
     }
-    return '';
+    selectProxy('');
+  }
+  function renderProxyControls(){
+    const locked=!!(pending||state.busy||state.monitoring);
+    const {system,listeners,summary,mismatch,trial}=proxyChoiceState(state.detected_proxies,$('extra-proxy').value);
+    $('proxy-status').textContent=`代理：${summary}`;
+    $('proxy-mismatch').hidden=!mismatch;
+    $('proxy-mismatch-label').textContent=mismatch;
+    const tryButton=$('try-listener');
+    tryButton.hidden=!trial;
+    tryButton.dataset.address=trial;
+    tryButton.textContent=trial?`试用监听端口 ${trial.split(':').pop()}`:'';
+    tryButton.title=trial;
+    for(const button of [tryButton,$('proxy-auto'),$('proxy-follow'),$('proxy-toggle')])button.disabled=locked;
+    const choices=$('proxy-choices'),key=JSON.stringify([system,listeners]);
+    if(choices.dataset.key!==key){
+      choices.dataset.key=key;
+      const chip=(address,label)=>{
+        const button=el('button','secondary-button',`${label} · ${address}`);
+        button.type='button';
+        button.addEventListener('click',()=>selectProxy(address));
+        return button;
+      };
+      choices.replaceChildren(...system.map(a=>chip(a,'系统')), ...listeners.map(a=>chip(a,'试用监听端口')));
+    }
+    for(const button of choices.children)button.disabled=locked;
   }
   function validateSettingsDialog(){
     try{options();showInputError('settings-error','');return true;}
@@ -138,7 +193,7 @@
     try{if(/\s/.test(url))throw new Error();validateSettings({targets:url});}
     catch(_){const error=new Error('请填写有效的网址，移除账号、空格、链接参数和片段。');error.field='target-add-input';throw error;}
     const targets=targetLines(value);
-    if(targets.length>=3){const error=new Error('最多检查 3 个网址，请先移除一个目标。');error.field='targets';throw error;}
+    if(targets.length>=6){const error=new Error('最多检查 6 个网址，请先移除一个目标。');error.field='targets';throw error;}
     return [...targets,url].join('\n');
   }
   function setBulkEditor(open){
@@ -155,6 +210,7 @@
     showInputError('quick-error',error.message);
     if(!error.field)return;
     if(error.field==='targets')setBulkEditor(true);
+    if(error.field==='extra-proxy')setProxyEditor(true);
     $(error.field).setAttribute('aria-invalid','true');
     if(focus)$(error.field).focus();
   }
@@ -167,8 +223,7 @@
   }
   function renderTargetScope(){
     const targets=targetLines($('targets').value);
-    $('target-list').replaceChildren(...targetHosts(targets).map(host=>el('span','target-chip',host)));
-    const chips=targets.slice(0,3).map((target,index)=>{
+    const chips=targets.slice(0,6).map((target,index)=>{
       let label='待修正网址',title=label;
       try{validateSettings({targets:target});label=new URL(target).host;title=target;}catch(_){}
       const chip=el('span','editable-target'),remove=el('button','remove-target','×');
@@ -186,9 +241,9 @@
     renderTargetControls();
   }
   function renderTargetControls(){
-    const locked=!!(pending||state.busy||state.monitoring),full=targetLines($('targets').value).length>=3;
+    const locked=!!(pending||state.busy||state.monitoring),full=targetLines($('targets').value).length>=6;
     $('target-add-form').classList.toggle('at-limit',full);
-    $('target-add-input').title=full?'最多 3 个网址，请先移除一个目标。':'';
+    $('target-add-input').title=full?'最多 6 个网址，请先移除一个目标。':'';
     $('target-add-input').disabled=locked||(full&&!$('target-add-input').value);
     $('target-add-button').disabled=locked||full;
     document.querySelectorAll('[data-remove-target]').forEach(button=>button.disabled=locked);
@@ -209,9 +264,7 @@
     $('include-logs').disabled=busy||!!state.monitoring;
     $('collect').disabled=busy||waitingPrefs||!!state.monitoring;['targets','extra-proxy','quick-logs'].forEach(id=>$(id).disabled=busy||!!state.monitoring);document.querySelectorAll('[data-recheck]').forEach(n=>n.disabled=busy||waitingPrefs||!!state.monitoring);
     renderTargetControls();
-    const suggested=systemProxySuggestion(list(state.samples).slice(-1)[0]),fill=$('fill-system-proxy');
-    fill.dataset.address=suggested;fill.classList.toggle('hidden',!suggested);fill.disabled=busy||!!state.monitoring;
-    fill.textContent='填入';fill.title=suggested?`填入系统代理 ${suggested}`:'';fill.setAttribute('aria-label','填入系统代理');
+    renderProxyControls();
     $('collect-label').textContent=busy&&live?'正在检查…':selectedSession?'检查现在':hasSamples?'再次检查':'开始检查';
     $('collect').classList.add('primary');$('collect').classList.toggle('is-busy',!!(busy&&live));
     $('next-action').classList.toggle('hidden',!!selectedSession&&assessment?.next_action!=='observe');
@@ -219,7 +272,7 @@
     $('next-action').textContent=running?'查看观察进度':'持续观察';
     $('next-action').dataset.action='timeline';
     $('next-action').disabled=pending;
-    $('settings-toggle').disabled=busy||!!state.monitoring;$('scope-settings').disabled=busy||!!state.monitoring;$('settings-done').disabled=busy||waitingPrefs||!!state.monitoring;
+    $('settings-toggle').disabled=busy||!!state.monitoring;$('settings-done').disabled=busy||waitingPrefs||!!state.monitoring;
     $('observe-settings').disabled=busy||!!state.monitoring||!!selectedSession;
     $('monitor').classList.toggle('hidden',running||!!selectedSession);$('monitor').disabled=busy||waitingPrefs||!!state.monitoring;
     $('monitor').textContent=`${finished?'重新':'开始'}观察 ${Number($('duration').value)/60} 分钟`;
@@ -245,7 +298,7 @@
     $('history-banner').classList.toggle('hidden',!selectedSession||currentView==='history'||currentView==='guide');
     $('history-context').textContent=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录。';$('return-live').textContent=state.monitoring?'查看实时观察':'回到实时检查';$('background-observation').classList.toggle('hidden',!state.monitoring||currentView==='timeline'&&live);$('background-observation-text').textContent=`后台正在观察，每 ${state.interval||30} 秒检查一次。`;const samples=list(data()?.samples),older=selectedSample>=0&&selectedSample<samples.length-1;$('sample-context').classList.toggle('hidden',!older);$('sample-position').textContent=older?`正在查看第 ${selectedSample+1} / ${samples.length} 次结果`:'';$('observation-summary').textContent=`共完成 ${samples.length} 次检查，其中 ${samples.filter(s=>['warn','error'].includes(s.assessment?.level||s.summary?.level)).length} 次需查看。`;
     $('overview-nav-label').textContent='当前检查';
-    $('overview-results').classList.toggle('hidden',!hasSamples);$('check-scope').classList.toggle('hidden',hasSamples);
+    $('overview-results').classList.toggle('hidden',!hasSamples);$('sample-config').classList.toggle('hidden',!hasSamples);
     const resultLevel=statusLevel(assessment?.level||current?.summary?.level),checking=!!(busy&&live);
     $('result-hero').className=`result-summary ${hasSamples?'has-result '+resultLevel:'welcome'}${checking?' checking':''}`;
     const symbol=$('status-symbol'),symbolName=checking?'collect':({ok:'check',warn:'warning',error:'failure'}[resultLevel]||'overview');
@@ -337,10 +390,9 @@
     const fallback=list(current?.findings).filter(f=>f.level!=='info').map((f,i)=>({id:`legacy-${i}`,title:f.title,level:f.level,observed:f.evidence,meaning:f.explanation,steps:[{action:f.next_step,expected:'按说明复查后，点击「再次检查」对照结果。'}],help_query:f.search}));
     const issues=list(assessment?.issues).length?assessment.issues:fallback.length?fallback:[{id:'app_check',title:'回到发生问题的 App，重试原来的操作',level:'info',observed:'本轮检查由 curl 访问所填网址，没有使用 App 的登录账号。',meaning:'浏览器与 App 可能使用不同的代理设置和服务地址。请按实际功能继续验证。',steps:[{action:'在浏览器打开同一网址，再回到原来的 App 重试发生故障的操作。',expected:'如果网页可用而 App 失败，优先查看 App 的代理设置、登录状态和具体错误。'},{action:'如果问题偶尔出现，打开“持续观察”并开始；故障发生时，填写 App 名称、操作和报错，再点击“保存备注”。',expected:'查看故障前后的检查时间点，确认哪些网站同时连接失败。'}],help_query:'App'}];
     issues.forEach((issue,index)=>{
-      const card=el('details',`action-card ${statusLevel(issue.level)}`);
-      card.open=index===0;
-      const summary=el('summary');
-      summary.append(el('span','action-number',String(index+1)),el('h3','',issue.title||'继续排查'),icon('chevron'));
+      const card=el('article',`action-card ${statusLevel(issue.level)}`);
+      const summary=el('header','action-heading');
+      summary.append(el('span','action-number',String(index+1)),el('h3','',issue.title||'继续排查'));
       const body=el('div','action-body');
       if(issue.observed){
         const observed=el('div','issue-observed');
@@ -379,11 +431,11 @@
       card.append(summary,body);
       root.append(card);
     });
-    const checkItems=list(assessment?.checks);checkItems.forEach(c=>{const item=el('div',`check-item ${statusLevel(c.status)}`),header=el('div');header.append(el('span','check-dot'),el('strong','',c.label||c.id),el('span','check-status',c.status_text||levelText[c.status]||'未确认'));item.append(header,el('p','',c.detail||levelText[c.status]||'未确认'));checks.append(item);});$('assessment-checks').parentElement.classList.toggle('hidden',!checkItems.length);
-    $('assessment-scope').textContent='已检查的项目';$('scope-detail').textContent=assessment?.scope||'读取 Mac 网络设置，使用 curl 下载所填网址的内容。curl 没有使用你的浏览器登录状态。未指定代理的请求仍可能经过系统 VPN；App 内的登录、通话和上传需要另外验证。';
+    const checkItems=list(assessment?.checks);checkItems.forEach(c=>{const item=el('div',`check-item ${statusLevel(c.status)}`),header=el('div');header.append(el('span','check-dot'),el('strong','',c.label||c.id),el('span','check-status',c.status_text||levelText[c.status]||'未确认'));item.append(header,el('p','',c.detail||levelText[c.status]||'未确认'));checks.append(item);});
+    $('assessment-scope').textContent=checkItems.length?`${checkItems.length} 项`:'';$('scope-detail').textContent=assessment?.scope||'读取 Mac 网络设置，使用 curl 下载所填网址的内容。curl 没有使用你的浏览器登录状态。未指定代理的请求仍可能经过系统 VPN；App 内的登录、通话和上传需要另外验证。';
   }
-  function factRow(f){const d=el('details','fact'),sum=el('summary'),label={vpn_services:'VPN / TUN',default_route:'默认网络接口',dns:'DNS 服务器'}[f.id]||f.label;sum.append(el('span','fact-label',label),el('span','fact-value',stringify(f.value)));d.append(sum,el('p','',f.explanation||'打开左侧“原始信息”，可查看读取该设置时执行的命令与输出。'));return d;}
-  function renderFacts(items){const facts=list(items),keyIds=['system_proxy',facts.some(f=>f.id==='vpn_services')?'vpn_services':'tunnel','default_route','dns','proxy_apps'];$('key-facts').replaceChildren();$('facts').replaceChildren();if(!facts.length){$('key-facts').append(empty('尚未读取'));$('fact-count').textContent='';return;}keyIds.forEach(id=>{const f=facts.find(item=>item.id===id);if(f)$('key-facts').append(factRow(f));});const other=facts.filter(f=>!keyIds.includes(f.id));other.forEach(f=>$('facts').append(factRow(f)));$('fact-count').textContent=`${other.length} 项`;}
+  function factRow(f){const d=el('article','fact'),sum=el('div','fact-heading'),label={vpn_services:'VPN / TUN',default_route:'默认网络接口',dns:'DNS 服务器'}[f.id]||f.label;sum.append(el('span','fact-label',label),el('span','fact-value',stringify(f.value)));d.append(sum);if(f.explanation)d.append(el('p','',f.explanation));return d;}
+  function renderFacts(items){const facts=list(items),keyIds=['system_proxy',facts.some(f=>f.id==='vpn_services')?'vpn_services':'tunnel','default_route','dns','proxy_apps'];$('key-facts').replaceChildren();$('facts').replaceChildren();if(!facts.length){$('key-facts').append(empty('尚未读取'));$('fact-count').textContent='';return;}keyIds.forEach(id=>{const f=facts.find(item=>item.id===id);if(f)$('key-facts').append(factRow(f));});const other=facts.filter(f=>!keyIds.includes(f.id));other.forEach(f=>$('facts').append(factRow(f)));$('fact-count').textContent=`${facts.length} 项`;}
   function systemKpis(current,manual){
     const fingerprint=current.fingerprint||{},facts=list(current.facts);
     const fact=id=>facts.find(item=>item.id===id)?.value;
@@ -656,26 +708,26 @@
     groups.active.forEach(client=>{
       const block=el('article','runtime-client'),heading=el('div','runtime-client-heading');heading.append(el('strong','',client.app||'代理软件'),el('span','runtime-mode',runtimeMode(client.mode)),el('span','',client.status==='ok'?'已读取':client.status==='partial'?'部分取得':'未取得'));block.append(heading,el('p','field-help',`${client.source||'本机代理状态检测'} · ${client.reason||'未提供读取说明'}`));
       const errors=list(client.errors).filter(e=>e.reason!==client.reason||!e.reason);if(errors.length){const ul=el('ul','runtime-errors');errors.forEach(e=>ul.append(el('li','',`${{configs:'模式',proxies:'策略组',connections:'连接'}[e.part]||'状态'}：${e.reason||'未取得'}`)));block.append(ul);}
-      if(kind!=='connections'){
-        const groups=list(client.groups).filter(g=>runtimeMatches({...g,app:client.app},query)),details=el('details','runtime-groups'),sum=el('summary','',`策略组当前选择 · ${groups.length} / ${list(client.groups).length}`);details.open=!!query;details.append(sum);
+      const showRecords=kind!=='overview'||!!query;
+      if(showRecords&&kind!=='connections'){
+        const groups=list(client.groups).filter(g=>runtimeMatches({...g,app:client.app},query)),details=el('section','runtime-groups'),sum=el('h3','',`策略组当前选择 · ${groups.length} / ${list(client.groups).length}`);details.append(sum);
         if(groups.length){const grid=el('div','runtime-group-list');groups.forEach(g=>{const row=el('div');row.append(el('strong','',g.name||'未命名策略组'),el('span','',`→ ${g.selected||'未取得选择'}`),el('small','',g.type||''));grid.append(row);});details.append(grid);}else details.append(empty(query?'没有匹配的策略组。':'没有取得策略组选择；请按下方步骤在代理软件中查看。'));block.append(details);
       }
-      if(kind!=='groups'){
+      if(showRecords&&kind!=='groups'){
         const connections=list(client.connections).filter(c=>runtimeMatches({...c,app:client.app},query)),display=connectionDisplay(client,connections.length,query);
-        const drawer=el('details','runtime-connections'),heading=el('summary','',display.title);
-        drawer.open=!!query||kind==='connections'||!display.acquired;
+        const drawer=el('section','runtime-connections'),heading=el('h3','',display.title);
         drawer.append(heading);block.append(drawer);
         if(client.connections_truncated)drawer.append(el('p','field-help',`只保留前 128 / ${client.connection_count} 条`));
         if(display.acquired&&connections.length){const wrap=el('div','runtime-table-scroll'),table=el('table','runtime-table'),thead=el('thead'),tr=el('tr');['连接目标','命中规则','实际代理链','连接开始'].forEach(label=>tr.append(el('th','',label)));thead.append(tr);table.append(thead);const body=el('tbody');connections.forEach(c=>{const row=el('tr'),target=el('td');target.append(el('strong','',c.host||c.destination_ip||'未取得目标'),el('small','',`${c.destination_ip||'IP 未取得'}${c.destination_port?':'+c.destination_port:''} · ${c.network||'协议未取得'}`));row.append(target,el('td','',`${c.rule||'未取得规则'}${c.rule_payload?' · '+c.rule_payload:''}`),el('td','',list(c.chains).join(' → ')||'未取得代理链'),el('td','',c.start?time(c.start):'未取得'));body.append(row);});table.append(body);wrap.append(table);drawer.append(wrap);}else drawer.append(empty(display.acquired?display.empty:'未取得连接快照'));
       }
-      if(list(client.manual_steps).length){const d=el('details','runtime-manual'),sum=el('summary','',`在 ${client.app||'代理软件'} 中手动核对`),steps=el('ol');list(client.manual_steps).forEach(step=>steps.append(el('li','',step)));d.append(sum,steps);block.append(d);}root.append(block);
+      if((showRecords||client.status!=='ok')&&list(client.manual_steps).length){const d=el('section','runtime-manual'),sum=el('h3','',`在 ${client.app||'代理软件'} 中手动核对`),steps=el('ol');list(client.manual_steps).forEach(step=>steps.append(el('li','',step)));d.append(sum,steps);block.append(d);}root.append(block);
     });
     if(groups.inactive.length){
-      const details=el('details','runtime-inactive'),names=groups.inactive.map(client=>client.app||'代理软件');
-      details.append(el('summary','',`未运行的代理软件（${names.length}）：${names.join('、')}`));
+      const details=el('section','runtime-inactive'),names=groups.inactive.map(client=>client.app||'代理软件');
+      details.append(el('h3','',`未运行的代理软件（${names.length}）：${names.join('、')}`));
       const items=el('ul');
       groups.inactive.forEach(client=>items.append(el('li','',`${client.app||'代理软件'} · ${client.reason||'仅发现本机配置'}`)));
-      details.append(items);root.append(details);
+      if(kind!=='overview'||query)details.append(items);root.append(details);
     }
     root.append(el('p','field-help','连接快照是读取时仍在接口中的连接，未保证对应本轮检查请求。此处为本机原文；连接目标、节点和规则可能包含私人信息，分享请使用“搜索与求助”。'));
   }
@@ -716,7 +768,7 @@
     const outputs=el('div','sample-probe-results');list(current.probes).forEach(p=>outputs.append(el('p',statusLevel(p.status),`${targetHosts([p.target])[0]} · ${p.route==='no_explicit_proxy'?'未指定代理':'指定本机代理'} · ${probeOutcome(p,current)} · ${Number.isFinite(p.latency_ms)?Math.round(p.latency_ms)+' ms':'耗时未取得'}`)));root.append(outputs,el('h3','',index?'与上一次相比':'比较结果'));const changes=el('ul','sample-diff');snapshotChanges(samples[index-1],current).forEach(change=>changes.append(el('li','',change)));root.append(changes);
   }
   function evidenceCategory(e){const text=[e.id,e.label].join(' ').toLowerCase();if(/probe_|网站|curl/.test(text))return 'probe';if(/dns|解析/.test(text))return 'dns';if(/log|日志/.test(text))return 'logs';if(/proxy|vpn|tunnel|代理|隧道/.test(text))return 'proxy';if(/route|ifconfig|interface|netstat|接口|路由|网卡/.test(text))return 'network';return 'other';}
-  function renderFindings(items){const all=list(items),hasAssessment=list(sample()?.assessment?.issues).length>0,issues=all.filter(f=>f.level!=='info'&&!/默认流量入口经过隧道/.test(f.title||'')&&(!hasAssessment||!/指定本机代理后收到 HTTP|部分网站测试失败|部分网站返回 HTTP/.test(f.title||'')));const root=$('findings');root.replaceChildren();root.closest('.additional-findings').classList.toggle('hidden',!issues.length);$('finding-count').textContent=issues.length?`${issues.length} 项`:'';if(!issues.length)return;issues.forEach(f=>{const row=el('details',`finding ${statusLevel(f.level)}`),sum=el('summary');sum.append(el('span','finding-title',f.title),el('span','finding-evidence',stringify(f.evidence)));const body=el('div','finding-body');[['检查结果',f.evidence],['可能原因',f.explanation],['排查建议',f.next_step]].forEach(([label,value])=>{if(value){const p=el('p');p.append(el('b','',`${label}：`),document.createTextNode(stringify(value)));body.append(p);}});if(f.search){const b=el('button','text-button','生成可分享的搜索词');b.addEventListener('click',openShare);body.append(b);}row.append(sum,body);root.append(row);});}
+  function renderFindings(items){const all=list(items),hasAssessment=list(sample()?.assessment?.issues).length>0,issues=all.filter(f=>f.level!=='info'&&!/默认流量入口经过隧道/.test(f.title||'')&&(!hasAssessment||!/指定本机代理后收到 HTTP|部分网站测试失败|部分网站返回 HTTP/.test(f.title||'')));const root=$('findings');root.replaceChildren();root.closest('.additional-findings').classList.toggle('hidden',!issues.length);$('finding-count').textContent=issues.length?`${issues.length} 项`:'';if(!issues.length)return;issues.forEach(f=>{const row=el('article',`finding ${statusLevel(f.level)}`),sum=el('h3','finding-title',f.title);const body=el('div','finding-body');[['检查结果',f.evidence],['可能原因',f.explanation],['排查建议',f.next_step]].forEach(([label,value])=>{if(value){const p=el('p');p.append(el('b','',`${label}：`),document.createTextNode(stringify(value)));body.append(p);}});if(f.search){const b=el('button','text-button','生成可分享的搜索词');b.addEventListener('click',openShare);body.append(b);}row.append(sum,body);root.append(row);});}
   function renderRepairs(current){
     const note=current?.assessment?.snapshot_note;
     $('snapshot-note').textContent=note||'';
@@ -724,10 +776,9 @@
     const options=list(current?.remedies),root=$('repair-options');
     $('repair-section').classList.toggle('hidden',!options.length);
     root.replaceChildren();
-    options.forEach((item,index)=>{
-      const card=el('details','action-card'),summary=el('summary'),body=el('div','action-body');
-      card.open=index===0;
-      summary.append(el('h3','',item.title),el('span','field-help',`风险：${item.risk}`),icon('chevron'));
+    options.forEach(item=>{
+      const card=el('article','action-card'),summary=el('header','action-heading'),body=el('div','action-body');
+      summary.append(el('h3','',item.title),el('span','field-help',`风险：${item.risk}`));
       body.append(el('h4','','触发证据'),el('p','',item.evidence),el('h4','','操作影响'),el('p','',item.explanation));
       const steps=el('ol','action-steps');
       list(item.gui_steps).forEach(step=>steps.append(el('li','',step)));
@@ -781,7 +832,7 @@
   }
   function renderTimeline(items,samples){renderSampleComparison(samples);const strip=$('sample-strip');strip.replaceChildren();samples.forEach((s,i)=>{const b=el('button',`sample-tick ${statusLevel(s.summary?.level)}${selectedSample===i||(selectedSample===-1&&i===samples.length-1)?' selected':''}`);b.title=`${time(s.timestamp)} · ${s.assessment?.title||s.summary?.title||'检查记录'}`;b.textContent=time(s.timestamp).slice(0,5);b.setAttribute('aria-label',b.title);b.setAttribute('aria-pressed',String(b.classList.contains('selected')));b.addEventListener('click',()=>{selectedSample=i;render(true);strip.children[i]?.focus({preventScroll:true});});strip.append(b);});$('timeline-range').textContent=samples.length?`${time(samples[0].timestamp)} — ${time(samples[samples.length-1].timestamp)}`:'尚无记录';$('timeline-hint').classList.toggle('hidden',!samples.length);$('observation-latest').classList.toggle('hidden',!samples.length);$('observation-latest').textContent=samples.length?`最近一次：${samples[samples.length-1].summary?.title||'检查已完成'}`:'';$('observation-counts').textContent=`${samples.length} 次检查 · ${items.length} 条变化与备注`;const root=$('timeline');root.replaceChildren();if(!items.length){root.append(empty('尚未记录到网络设置变化或故障备注。'));return;}items.filter(e=>$('timeline-filter').value==='all'||($('timeline-filter').value==='notes'?e.title==='人工标记':!['人工标记','开始观察','停止观察','观察结束'].includes(e.title))).slice().reverse().forEach(e=>{const row=el('div','timeline-item'),content=el('div');const eventTitle=e.title==='人工标记'?'故障备注':e.title||'记录';let detail=stringify(e.detail);if(e.title==='开始观察')detail=detail.replace(/目标间隔 (\d+) 秒，最长 (\d+) 秒；.*$/,(_,interval,duration)=>`每 ${interval} 秒检查一次，计划观察 ${Number(duration)/60} 分钟。`);content.append(el('strong','',eventTitle),el('p','',detail));row.append(el('time','',time(e.timestamp)),content);root.append(row);});}
   function evidenceMatches(e,query,onlyProblems){const searchable=[e.label,e.id,Array.isArray(e.command)?e.command.join(' '):e.command,e.output,e.error].join(' ').toLowerCase();return (!query||searchable.includes(query.toLowerCase()))&&(!onlyProblems||e.status!=='ok'||Number(e.returncode)>0);}
-  function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const category=$('evidence-category').value;const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems)&&(category==='all'||evidenceCategory(e)===category));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('details','evidence-item'),sum=el('summary','',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`),icon('chevron'));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);const copy=el('button','text-button','复制本机命令与输出');copy.title='含本机敏感信息，仅供本机核对；对外分享请使用预览';copy.addEventListener('click',()=>copyToolText(`${meta.textContent}\n${pre.textContent}`,'已复制本机原文，可能包含私人信息。对外分享请使用“搜索与求助”预览。'));d.append(sum,meta,pre,copy);if(query)d.open=true;root.append(d);});}
+  function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const category=$('evidence-category').value;const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems)&&(category==='all'||evidenceCategory(e)===category));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('article','evidence-item'),sum=el('h3','evidence-heading',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);const copy=el('button','text-button','复制本机命令与输出');copy.title='含本机敏感信息，仅供本机核对；对外分享请使用预览';copy.addEventListener('click',()=>copyToolText(`${meta.textContent}\n${pre.textContent}`,'已复制本机原文，可能包含私人信息。对外分享请使用“搜索与求助”预览。'));d.append(sum,meta,pre,copy);root.append(d);});}
   function render(force=false){renderControls();renderSessions();const current=sample(),samples=list(data()?.samples),events=list(data()?.events);const key=JSON.stringify([selectedSession,selectedSample,samples.length,current?.timestamp,events.length,state.error]);if(!force&&key===lastRenderKey)return;lastRenderKey=key;$('sample-time').textContent=current?`${selectedSample>=0?'选中检查 · ':''}${time(current.timestamp,true)}${Number.isFinite(current.duration_ms)?` · 耗时 ${(current.duration_ms/1000).toFixed(1)} 秒`:''}`:'';$('evidence-time').textContent=current?time(current.timestamp,true):'';renderFacts(current?.facts);renderProbes(current?.probes);renderFindings(current?.findings);renderHeroTargets(current);renderAssessment(current);renderRepairs(current);renderSessionConclusion(data()?.session_assessment, samples.length);renderTimeline(events,samples);renderEvidence(current?.evidence);renderProxyRuntime(current?.proxy_runtime);}
   async function refresh(){if(quitting)return;if(refreshing)return refreshing;clearTimeout(pollTimer);refreshing=(async()=>{try{const next=await api('/api/state');if(!next||typeof next!=='object')throw new Error('本地工具返回了空状态。');state=next;restorePrefs(state.prefs);$('connection-status').textContent='';error(state.error||'');render();}catch(e){error(`无法读取本地工具：${e.message} 已有结果仍可查看；如果工具已退出，请重新启动。`);$('connection-status').textContent='本地连接中断';}finally{refreshing=null;if(!quitting)pollTimer=setTimeout(refresh,2000);}})();return refreshing;}
   async function action(path,body,message,afterSuccess){
@@ -886,8 +937,10 @@
   document.querySelectorAll('dialog').forEach(dialog=>{dialog.addEventListener('close',notifyNative);dialog.addEventListener('cancel',()=>setTimeout(notifyNative,0));});
   if(window.netlensNative)document.documentElement.classList.add('native');
   const helpArticles=[
-  {title:'如何搜索，怎样把 ZIP 交给其他 Agent',category:'记录与分享',keywords:'搜索 求助 交接 交给Agent AI 提示词 ZIP 导出',paras:['完成检查或选取历史记录后，打开“搜索与求助”，补充实际失败的 App、操作、时间和现象，再生成资料。','搜索关键词可以直接粘贴到搜索引擎；问题描述适合发给论坛、朋友或 AI。默认关键词不带网址、IP 和手写内容。','核对分享内容后保存 ZIP，解压并打开 report.html 查看。向其他 Agent 上传这个 ZIP，并粘贴应用生成的 Agent 提示词，让它先读交给Agent.md，再结合时间线和证据提出步骤。','保存的资料只包含生成预览时已有的检查。持续观察有新结果时，重新生成后再核对和导出。']},
-  {title:'哪些网络信息属于私密内容，分享前怎样核对',category:'记录与分享',keywords:'隐私 安全 密码 订阅 链接 token Cookie 凭据 私密 分享 明文',paras:['密码、验证码、Cookie、访问令牌和代理订阅链接可能被用于登录账号或使用你的服务。请勿填写在问题描述中，也不要上传到论坛、搜索引擎或其他 AI。','IP 地址、公司内网域名、设备名称、邮箱、用户目录和手写备注可能识别个人或组织。资料默认隐藏域名及标识，不附备注或原始命令输出；需要时逐项选择。','自动清理不能识别所有人名、业务内容和自由文本。生成后逐项检查问题描述与完整预览；发现私人内容时，取消相应选项或修改补充说明，再重新生成。','“原始信息”页面显示本机原文。不要直接截图或复制全部原始日志外发；应使用已预览的导出文件。发给 AI 也属于向外分享。']},
+  {title:'自动跟随系统代理和手动对照代理有什么区别？',category:'代理与 VPN',keywords:'端口识别 监听端口 系统代理 对照代理 自动跟随 手动指定 scutil netstat',paras:['自动跟随会读取 macOS 当前启用的本机系统代理，用其地址和端口进行指定代理测试。手动选用端口或填写地址后，这项测试改用你选的对照代理。点击“恢复自动跟随”，下次检查会重新读取系统代理。','未启用本机系统代理时，工具会列出本机正在监听的常见代理端口。监听只说明有程序在使用该端口，协议和用途请以代理软件设置为准。选择前不会自动通过这些候选端口发送请求。','手动指定只影响本工具的对照检查，不会更改 Mac 或其他软件的代理设置。']},
+
+  {title:'怎样把检查结果发给 AI、自己搜索或交给技术人员？',category:'记录与分享',keywords:'搜索 求助 交接 交给Agent AI 提示词 ZIP 导出',paras:['完成检查或选取历史记录后，打开“搜索与求助”，补充实际失败的 App、操作、时间和现象，再生成资料。','核对预览后，复制对话全文粘贴到 Cherry Studio 或 ChatGPT，也可以将保存的 .md 文件拖入对话框。自己搜索时，复制搜索关键词即可。默认关键词不带网址、IP 和手写内容。','技术人员或支持解压的 Agent 可以使用完整 ZIP。解压后打开 report.html 可查看报告，交给Agent.md 包含分析指引。','保存的资料只包含生成预览时已有的检查。持续观察有新结果时，重新生成后再核对和导出。']},
+  {title:'默认隐藏哪些隐私项？分享前怎样核对？',category:'记录与分享',keywords:'隐私 安全 密码 订阅 链接 token Cookie 凭据 私密 分享 明文',paras:['密码、验证码、Cookie、访问令牌和代理订阅链接可能被用于登录账号或使用你的服务。请勿填写在问题描述中，也不要上传到论坛、搜索引擎或其他 AI。','IP 地址、公司内网域名、设备名称、邮箱、用户目录和手写备注可能识别个人或组织。隐私导出默认隐藏域名、IP、设备和节点标识，不附备注、代理连接快照或原始命令输出。完整导出会保留域名和节点名，只建议发给自己配置的 AI。连接快照、备注和原始输出需在高级选项中单独开启。','自动清理不能识别所有人名、业务内容和自由文本。生成后逐项检查问题描述与完整预览；发现私人内容时，取消相应选项或修改补充说明，再重新生成。','“原始信息”页面显示本机原文。不要直接截图或复制全部原始日志外发；应使用已预览的导出文件。发给 AI 也属于向外分享。']},
   {title:'连接关闭或接收数据中断（curl 52 / curl 56）',category:'网站与应用',keywords:'连接关闭 连接中断 接收失败 curl 52 curl 56',paras:['curl 52 表示连接建立后，对方没有返回 HTTP 状态码就关闭了连接；curl 56 表示接收服务器数据时发生错误。','点击本条结果中的网址，在浏览器打开并记录具体提示。使用代理时，打开代理软件的日志，查找同一域名和时间附近的连接关闭或传输错误。','再次检查后，对照其他网址：多个网址同时中断时核对本机网络和代理连接；仅一个网址反复失败时，核对该网站及其代理规则。']},
   {
     "title": "第一次使用：从检查到排查",
@@ -902,12 +955,12 @@
   {
     "title": "本工具到底检查了什么",
     "category": "开始使用",
-    "keywords": "检查范围 目标 对象 curl 限制",
+    "keywords": "这次会检查什么 只读 检查范围 目标 对象 curl 超时 下载限制 1MiB",
     "paras": [
-      "工具读取这台 Mac 的网络接口、默认路由、DNS 服务器、系统代理和 VPN／TUN 信息；同时用系统 curl 命令访问“检查设置”中的网址。默认网址为 Apple、百度和 ChatGPT，可替换为出现问题的网站。",
-      "每个网址发送一次 HTTP GET 请求：记录域名解析、TCP 连接、TLS 安全连接和内容下载的结果。建立连接限时 3 秒，一次请求总计限时 6 秒；正文最多下载 1 MiB。检查不会加载页面里的图片、脚本等其他资源，也不会跟随网页跳转。",
+      "本工具只读采集这台 Mac 的网络接口、默认路由、DNS 服务器、系统代理和 VPN／TUN 信息。检查和修复建议均不会修改网络设置。在“当前检查”可将默认的五个网址替换为出现问题的网站，最多六个。",
+      "每个网址在未指定代理的路径上发送一次 HTTP GET 请求。有可用的对照代理时，会额外通过该代理请求同一网址。每条路径分别记录域名解析、TCP 连接、TLS 安全连接和内容下载的结果。建立连接限时 3 秒，一次请求总计限时 6 秒；正文最多下载 1 MiB。检查不会加载页面里的图片、脚本等其他资源，也不会跟随网页跳转。",
       "curl 没有使用浏览器的 Cookie 和登录账号。需要登录、视频通话、上传或长时间连接的功能，请回到对应 App 实际操作，再结合这里同一时刻的结果判断。",
-      "“未指定代理”表示没有给 curl 指定 HTTP／SOCKS 代理；系统 VPN 或 TUN 仍可能转发请求。填写本机代理地址后，会增加一组使用该地址的请求，供你对照。"
+      "“未指定代理”路径仍可能经过系统 VPN 或 TUN。打开“原始信息”可查看本轮实际配置、检查范围和命令输出。已适配的本机代理控制接口可提供模式、策略组和连接快照，短连接可能在采集前已结束；未取得时可按提示手动核对。"
     ]
   },
   {
@@ -1005,7 +1058,7 @@
     "paras": [
       "代理服务器代替应用转发请求。系统代理由 macOS 保存；有些 App 使用自己的代理设置；终端程序还可能读取 HTTP_PROXY、HTTPS_PROXY 等环境变量。它们可以分别配置，结果也可能不同。",
       "查看系统代理：苹果菜单 → 系统设置 → 网络 → 当前使用的网络 → 详细信息 → 代理。记录已开启的类型、服务器和端口；若使用代理软件，也查看该软件是否开启了“系统代理”。",
-      "127.0.0.1 或 localhost 表示这台 Mac 本身。若代理软件显示 HTTP 端口为 7890，可在本工具“检查设置”中填写 http://127.0.0.1:7890；SOCKS5 端口请填写 socks5h://127.0.0.1:端口，由代理软件解析域名。地址和端口须按软件实际显示填写。",
+      "127.0.0.1、localhost 和 [::1] 表示这台 Mac。按代理软件显示的端口与协议填写本机地址。HTTP 使用 http://，SOCKS5 使用 socks5h://，后者由代理软件解析域名。",
       "填写后再次检查，在“网站连接与下载结果”里对照“未指定代理”和“指定本机代理”。若只有指定代理失败，先核对代理软件运行状态、监听地址和端口。"
     ]
   },
@@ -1091,13 +1144,10 @@
   renderHelp();renderTargetScope();
   document.querySelectorAll('[data-view]').forEach(n=>n.addEventListener('click',()=>{view(n.dataset.view);renderControls();}));
   document.querySelector('.skip').addEventListener('click',e=>{e.preventDefault();$('main').setAttribute('tabindex','-1');$('main').focus();});
-  $('settings-toggle').addEventListener('click',()=>showDialog('settings'));$('proxy-input-help').addEventListener('click',()=>showDialog('settings'));
+  $('settings-toggle').addEventListener('click',()=>showDialog('settings'));
   $('observe-settings').addEventListener('click',()=>showDialog('settings'));
   $('snapshot-observe').addEventListener('click',()=>{view('timeline');renderControls();});
   $('next-action').addEventListener('click',()=>{view('timeline');renderControls();});
-  $('scope-settings').addEventListener('click',()=>{
-    setBulkEditor(true);$('targets').focus();
-  });
   $('target-add-form').addEventListener('submit',addTarget);
   $('target-add-input').addEventListener('input',()=>{clearQuickError();renderTargetControls();});
   $('target-bulk-toggle').addEventListener('click',()=>{
@@ -1106,22 +1156,33 @@
     if(open&&!$('targets').disabled)$('targets').focus();
   });
   $('targets').addEventListener('input',()=>{editedPrefs.add('targets');clearQuickError();renderTargetScope();});
-  $('extra-proxy').addEventListener('input',()=>{editedPrefs.add('extra-proxy');clearQuickError();});
-  $('fill-system-proxy').addEventListener('click',()=>{
-    const address=$('fill-system-proxy').dataset.address;
-    if(!address)return;
-    $('extra-proxy').value=address;editedPrefs.add('extra-proxy');clearQuickError();$('extra-proxy').focus();
+  $('extra-proxy').addEventListener('input',()=>{editedPrefs.add('extra-proxy');clearQuickError();renderProxyControls();});
+  $('proxy-toggle').addEventListener('click',()=>{
+    const open=$('proxy-editor').hidden;
+    setProxyEditor(open);
+    if(open)$('extra-proxy').focus();
   });
+  $('proxy-auto').addEventListener('click',followSystemProxy);
+  $('proxy-follow').addEventListener('click',followSystemProxy);
+  $('try-listener').addEventListener('click',()=>selectProxy($('try-listener').dataset.address));
   document.querySelectorAll('[data-probe-filter]').forEach(button=>button.addEventListener('click',()=>{
     probeFilter=button.dataset.probeFilter;
     applyProbeFilter();
   }));
+  function setPanelVisible(button,panel,visible){
+    panel.hidden=!visible;
+    button.setAttribute('aria-expanded',String(visible));
+  }
+  [['manual-proxy-toggle','manual-proxy-form'],['share-advanced','share-switches']].forEach(([toggleId,panelId])=>{
+    const button=$(toggleId),panel=$(panelId);
+    button.addEventListener('click',()=>setPanelVisible(button,panel,panel.hidden));
+  });
   $('manual-proxy-form').addEventListener('input',()=>{manualEdited=true;validateManualProxy();});
   $('manual-proxy-form').addEventListener('submit',saveManualProxy);
   $('share-manual-edit').addEventListener('click',()=>{
     view('overview');renderControls();
     if(selectedSession){$('manual-proxy-card').focus();return;}
-    $('manual-proxy-editor').open=true;$('manual-proxy-software').focus();
+    setPanelVisible($('manual-proxy-toggle'),$('manual-proxy-form'),true);$('manual-proxy-software').focus();
   });
   $('assessment-help').addEventListener('click',()=>openHelp('本工具到底检查了什么'));
   $('workspace-export').addEventListener('click',()=>showDialog('export-dialog'));
@@ -1168,7 +1229,7 @@
     $('export-status').textContent=message;$('export-status').classList.remove('hidden');$('share-after-export').classList.toggle('hidden',status!=='saved'||!String(filename).toLowerCase().endsWith('.zip'));
   };
 
-  $('runtime-search').addEventListener('input',()=>renderProxyRuntime(sample()?.proxy_runtime));$('runtime-kind').addEventListener('change',()=>renderProxyRuntime(sample()?.proxy_runtime));$('runtime-clear').addEventListener('click',()=>{$('runtime-search').value='';$('runtime-kind').value='all';renderProxyRuntime(sample()?.proxy_runtime);});
+  $('runtime-search').addEventListener('input',()=>renderProxyRuntime(sample()?.proxy_runtime));$('runtime-kind').addEventListener('change',()=>renderProxyRuntime(sample()?.proxy_runtime));$('runtime-clear').addEventListener('click',()=>{$('runtime-search').value='';$('runtime-kind').value='overview';renderProxyRuntime(sample()?.proxy_runtime);});
   $('history-filter').addEventListener('change',renderSessions);$('evidence-category').addEventListener('change',()=>renderEvidence(sample()?.evidence));$('timeline-filter').addEventListener('change',()=>renderTimeline(list(data()?.events),list(data()?.samples)));
   $('quick-logs').addEventListener('change',()=>{editedPrefs.add('include-logs');$('include-logs').checked=$('quick-logs').checked;});$('include-logs').addEventListener('change',()=>{editedPrefs.add('include-logs');$('quick-logs').checked=$('include-logs').checked;});
   document.addEventListener('keydown',e=>{if((e.metaKey||e.ctrlKey)&&!e.altKey&&/^[1-6]$/.test(e.key)&&!document.querySelector('dialog[open]')){e.preventDefault();view(['overview','timeline','share','history','evidence','guide'][Number(e.key)-1]);renderControls();}});

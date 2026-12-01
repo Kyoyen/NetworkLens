@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from .collector import MAX_TARGETS, detect_local_proxies
 from .diagnosis import assess, assess_session, describe_change
 from .remedies import remedies
 from .report import export_report, reject_credentials, validate_manual_proxy
@@ -59,6 +60,9 @@ class Manager:
         self.directory.chmod(0o700)
         (self.directory / 'sessions').mkdir(exist_ok=True, mode=0o700)
         self.lock = threading.RLock()
+        self._proxy_lock = threading.Lock()
+        self._proxy_cache = None
+        self._proxy_cache_until = 0
         self.busy = False
         self.monitoring = False
         self.prefs = self._load_prefs()
@@ -181,8 +185,8 @@ class Manager:
         if targets == []:
             targets = None
         if targets is not None:
-            if not isinstance(targets, list) or not 1 <= len(targets) <= 3:
-                raise ValueError('请填写 1–3 个目标网址')
+            if not isinstance(targets, list) or not 1 <= len(targets) <= MAX_TARGETS:
+                raise ValueError(f'请填写 1–{MAX_TARGETS} 个目标网址')
             targets = [validate_target(t) for t in targets]
             for target in targets:
                 reject_credentials(target, url=True)
@@ -450,12 +454,18 @@ class Manager:
         return result
 
     def state(self):
+        # 并发轮询共用一次检测，读取系统命令时仍能开始、停止或保存采样。
+        with self._proxy_lock:
+            if self._proxy_cache is None or time.monotonic() >= self._proxy_cache_until:
+                self._proxy_cache = detect_local_proxies()
+                self._proxy_cache_until = time.monotonic() + 4
+            detected = copy.deepcopy(self._proxy_cache)
         with self.lock:
             session = assess_session(self.samples, self.events)
             return dict(busy=self.busy, monitoring=self.monitoring, interval=self.interval,
                 duration=self.duration, remaining=max(0, int(self.deadline-time.monotonic())) if self.monitoring else 0,
                 error=self.error, samples=_present_samples(self.samples[-300:], session), events=copy.deepcopy(self.events[-1000:]),
-                session_assessment=session,
+                session_assessment=session, detected_proxies=detected,
                 sessions=copy.deepcopy(self._sessions()), session_id=self.session_id, data_dir=str(self.directory),
                 manual_proxy=copy.deepcopy(self.manual_proxy), prefs=copy.deepcopy(self.prefs))
 
