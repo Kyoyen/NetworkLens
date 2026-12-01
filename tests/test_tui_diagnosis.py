@@ -49,6 +49,21 @@ class TerminalDiagnosisTest(unittest.TestCase):
         self.assertIn("疑似触发 12:01:00 · DNS 解析器", text)
         self.assertIn("完整时间线", text)
 
+    def test_proxy_and_direct_comparison_keep_their_path_and_curl_result(self):
+        target = "https://example.test/"
+        proxy = dict(target=target, route="explicit_proxy", system_proxy_for_target=True, http_code=200, status="ok", returncode=0)
+        direct = dict(target=target, route="no_explicit_proxy", http_code=0, status="error", returncode=35)
+        sample = dict(summary=dict(title="经系统代理通过检查", level="ok"), probes=[direct, proxy])
+        text = self.render({"samples": [sample]})
+        self.assertIn("经系统代理通过检查", text)
+        self.assertIn("未指定代理（对照）", text)
+        self.assertIn("curl 35", text)
+        self.assertIn("系统代理 · 完成 · HTTP 200", text)
+        proxy.update(system_proxy_for_target=False, proxy_source="manual")
+        text = self.render({"samples": [sample]})
+        self.assertIn("手动对照代理", text)
+        self.assertNotIn("未指定代理（对照）", text)
+
     def test_historical_observation_uses_selected_session(self):
         self.ui.history_id = "历史"
         self.ui.history_data = present_history({"samples": observation()["samples"][:1]})

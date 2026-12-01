@@ -347,3 +347,50 @@ class LocalControllerTests(unittest.TestCase):
         self.assertTrue(client['running'])
         self.assertEqual(client['status'], 'ok')
         self.assertNotIn(secret, str(client))
+
+
+class ClientRecognitionTests(unittest.TestCase):
+    def test_merge_gui_core_and_bindings_without_dispatching_other_control_apis(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch('netlens.proxy_runtime.verify_owner') as verify, \
+             patch('netlens.proxy_runtime.snapshot') as snapshot_call, \
+             patch('netlens.proxy_runtime.process_output') as ps:
+            ps.return_value = '\n'.join((
+                '/Applications/ClashX Pro.app/Contents/MacOS/ClashX Pro',
+                '/Applications/ClashX Pro.app/Contents/Resources/mihomo',
+                '/Applications/Stash.app/Contents/PlugIns/StashWidget.appex/Contents/MacOS/Stash',
+                '/Applications/Proxyman.app/Contents/MacOS/Proxyman',
+            ))
+            owners = [dict(process='mihomo', app='ClashX Pro', port=7897, source='system'),
+                      dict(process='custom-proxy-core', port=10808, source='manual')]
+            result = collect_proxy_runtime(directory, listener_owners=[*owners, *owners])
+            clients = {client['app']: client for client in result['clients']}
+            self.assertEqual(len(clients), len(result['clients']))
+            self.assertEqual(set(clients), {'ClashX Pro', 'custom-proxy-core', 'Proxyman'})
+            self.assertEqual(clients['ClashX Pro']['listener_processes'], ['mihomo'])
+            self.assertEqual(clients['ClashX Pro']['listener_ports'], [7897])
+            self.assertIn('系统代理端口 7897', clients['ClashX Pro']['reason'])
+            self.assertIn('手动对照代理端口 10808', clients['custom-proxy-core']['reason'])
+            for client in clients.values():
+                self.assertEqual(client['status'], 'unsupported')
+                self.assertTrue(client['running'])
+                self.assertTrue(client['manual_steps'])
+                self.assertFalse(client['mode'])
+            self.assertNotIn('/Applications', str(result))
+            verify.assert_not_called()
+            snapshot_call.assert_not_called()
+
+    def test_generic_mihomo_does_not_use_leftover_clash_controller(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch('netlens.proxy_runtime.verify_owner') as verify, \
+             patch('netlens.proxy_runtime.process_output') as ps:
+            folder = Path(directory) / 'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev'
+            folder.mkdir(parents=True)
+            (folder/'config.yaml').write_text('external-controller: 127.0.0.1:9090\nsecret: private\n')
+            clients = collect_proxy_runtime(directory, process_apps=['mihomo'], listener_owners=[
+                dict(process='mihomo', port=7897, source='system')])['clients']
+            self.assertEqual({c['app']: c['status'] for c in clients},
+                             {'Clash Verge Rev': 'not_running', 'mihomo': 'unsupported'})
+            self.assertNotIn('private', str(clients))
+            verify.assert_not_called()
+            ps.assert_not_called()

@@ -2,9 +2,10 @@
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime
+import re
 from urllib.parse import urlsplit
 
-SCOPE = ('读取这台 Mac 的 Wi‑Fi/有线接口、路由、DNS、系统代理和 VPN 设置，再用 curl 向所选网址发送一次不带账号信息的 GET 请求。'
+SCOPE = ('读取这台 Mac 的 Wi‑Fi/有线接口、路由、DNS、系统代理和 VPN 设置，再用 curl 在每条受测路径上向所选网址发送一次不带账号信息的 GET 请求。'
          '每次连接最多等待 3 秒，整个请求最多 6 秒，下载内容上限为 1 MiB（约 1 MB）。'
          '不携带浏览器登录状态，不自动访问跳转后的网址，也不加载网页引用的图片和脚本。'
          '未单独指定代理时仍可能经过 VPN / TUN。App 登录、聊天、上传和视频通话需回到相应 App 检查。')
@@ -166,12 +167,66 @@ def _observed(probe, evidence):
     return f'{_host(probe)}（{method}）：{result}'
 
 
+def tested_proxy_address(probe, fallback):
+    """Recover the explicit endpoint recorded by different collector versions."""
+    if probe.get('proxy_address'):
+        return probe['proxy_address']
+    label = probe.get('label')
+    match = re.fullmatch(r'(?:指定本机代理 |通过本机代理（(?:手动填写|系统设置)）)(\S+)', label) if isinstance(label, str) else None
+    return match[1] if match else fallback
+
+
+def trusted_system_probe(sample, probe):
+    """Only a tested endpoint matching this URL's configured proxy represents the system path."""
+    if probe.get('route') != 'explicit_proxy' or probe.get('proxy_differs_from_system') is True:
+        return False
+    if 'system_proxy_for_target' in probe:
+        return probe['system_proxy_for_target'] is True
+    # Older recordings may contain the address in the label or the proxy_test fact.
+    from .collector import parse_proxy, system_proxy_for_target, validate_proxy
+    fp = sample.get('fingerprint')
+    fields = fp.get('系统代理') if isinstance(fp, dict) else None
+    config = next((e for e in sample.get('evidence') or [] if e.get('id') == 'proxy'), None)
+    if config is not None and config.get('status') != 'ok':
+        return False
+    if config and (not isinstance(fields, dict) or not fields or isinstance(fields.get('ExceptionsList'), str)):
+        raw = config.get('output')
+        if isinstance(raw, str) and raw:
+            fields = parse_proxy(raw)
+    expected = system_proxy_for_target(fields, probe.get('target', ''))
+    if not expected:
+        return False
+    fact_address = next((f.get('value') for f in sample.get('facts') or [] if f.get('id') == 'proxy_test'), '')
+    address = tested_proxy_address(probe, fact_address)
+    try:
+        return validate_proxy(address) == expected
+    except ValueError:
+        return False
+
+
+def annotate_system_paths(sample):
+    """无损补齐已复制的样本，保证旧记录在呈现、脱敏后仍按同一条路径判断。"""
+    for probe in sample.get('probes') or []:
+        if probe.get('route') == 'explicit_proxy':
+            probe['system_proxy_for_target'] = trusted_system_probe(sample, probe)
+    return sample
+
+
+def comparison_only(sample, probe):
+    """Return whether the no-proxy request is a control for this target in this round."""
+    return probe.get('route') == 'no_explicit_proxy' and any(
+        p.get('target') == probe.get('target') and trusted_system_probe(sample, p)
+        for p in sample.get('probes') or [])
+
+
 def assess(sample):
     probes = sample.get('probes') or []
     evidence = sample.get('evidence') or []
     facts = {f.get('id'): f for f in sample.get('facts') or []}
+    primary = [p for p in probes if not comparison_only(sample, p)]
+    system_targets = {p.get('target') for p in primary if trusted_system_probe(sample, p)}
     categories = {}
-    for p in probes:
+    for p in primary:
         category = _category(p, _code(p, evidence))
         categories.setdefault(category, []).append(p)
     issues = []
@@ -185,16 +240,36 @@ def assess(sample):
                            targets=list(dict.fromkeys(p.get('target') for p in members if p.get('target'))),
                            search_terms=_search_terms(category, members, evidence)))
     # A comparison is meaningful only for the same target in this sweep.
-    for target in dict.fromkeys(p.get('target') for p in probes):
-        pair = [p for p in probes if p.get('target') == target]
-        if len(pair) > 1 and any(p.get('http_code') for p in pair) and any(not p.get('http_code') for p in pair):
-            issues.insert(0, dict(id='path_difference', title='同一网址使用代理和未指定代理时，检查结果不同', level='warn',
-                observed='；'.join(_observed(p, evidence) for p in pair), targets=[target],
-                meaning='一组检查单独使用了本机代理，另一组按系统路由发送请求。后者仍可能经过 VPN / TUN。先核对故障 App 使用哪种代理设置。',
-                steps=[dict(action='打开故障 App 的网络或代理设置，查看它选择了「系统代理」、自定义代理还是不使用代理；同时在代理软件日志中查找该 App 的请求。',
-                            expected='确认 App 的代理地址和端口与代理软件一致；日志没有该 App 请求时，继续检查 App 自己的代理支持或配置。')],
-                help_query='代理', search_terms=_search_terms('path_difference', pair, evidence)))
-            break
+    pairs = defaultdict(dict)
+    for p in probes:
+        pairs[p.get('target')][p.get('route')] = p
+    needs_proxy = []
+    comparisons = []
+    for target, paths in pairs.items():
+        direct, proxy = paths.get('no_explicit_proxy'), paths.get('explicit_proxy')
+        if not direct or not proxy:
+            continue
+        if target in system_targets:
+            if not direct.get('http_code') and _category(proxy, _code(proxy, evidence)) == 'ok':
+                needs_proxy.append(target)
+        elif bool(direct.get('http_code')) != bool(proxy.get('http_code')):
+            comparisons.extend((direct, proxy))
+    if comparisons:
+        issues.insert(0, dict(id='path_difference', title='同一网址使用代理和未指定代理时，检查结果不同', level='warn',
+            observed='；'.join(_observed(p, evidence) for p in comparisons),
+            targets=list(dict.fromkeys(p['target'] for p in comparisons)),
+            meaning='指定的对照代理与未指定代理的请求结果不同。未指定代理的路径仍可能经过 VPN / TUN。',
+            steps=[dict(action='打开故障 App 的网络或代理设置，确认其使用的路径，再到代理软件日志核对同一请求。',
+                        expected='将 App 实际使用的路径与本轮对应的网址、代理地址和错误对照。')],
+            help_query='代理', search_terms=_search_terms('path_difference', comparisons, evidence)))
+    if needs_proxy:
+        issues.append(dict(id='app_proxy_hint', title='若 App 仍无法访问，请核对它是否使用系统代理', level='info',
+            targets=needs_proxy, observed='、'.join(_host(pairs[t]['explicit_proxy']) for t in needs_proxy)
+            + ' 经系统代理下载完成，未指定代理时未取得 HTTP 响应。',
+            meaning='对于依赖代理的网站，这种路径差异可以预期。未指定代理的对照仍可能经过 VPN / TUN。',
+            steps=[dict(action='若原来的操作仍失败，查看该 App 的代理设置，选择“使用系统代理”后重试。',
+                        expected='App 能完成原操作时，无需调整网络设置。')],
+            help_query='代理', search_terms='macOS App 使用系统代理'))
     if not issues and probes:
         issues.append(dict(id='app_check', title='连接检查通过，请验证原来失败的操作', level='ok',
             observed='所选网址已完成本次连接检查和内容下载，具体 HTTP 状态码见网址结果。',
@@ -209,10 +284,11 @@ def assess(sample):
             help_query='检查范围', targets=[], search_terms=_search_terms('no_results', [], evidence)))
         title, level, explanation, next_action = '还没有检查结果', 'unknown', '请开始一次检查，读取本机配置并测试所选网址。', 'recheck'
     else:
-        answered = sum(bool(p.get('http_code')) for p in probes)
+        answered = sum(bool(p.get('http_code')) for p in primary)
         if answered == 0:
-            level = 'error' if any(p.get('status') == 'error' for p in probes) else 'unknown'
-        elif answered < len(probes):
+            known_error = any(RECIPES[c][1] == 'error' for c in categories) or any(p.get('status') == 'error' for p in primary)
+            level = 'error' if known_error else 'unknown'
+        elif answered < len(primary):
             level = 'warn'
         elif set(categories) == {'407'}:
             level = 'warn'
@@ -220,15 +296,16 @@ def assess(sample):
             level = 'ok'
         else:
             level = 'unknown' if set(categories) == {'body_unknown'} else 'warn'
-        all_hosts = list(dict.fromkeys(_host(p) for p in probes))
-        attention_hosts = list(dict.fromkeys(_host(p) for category, members in categories.items() if category != 'ok' for p in members))
-        passed_hosts = [host for host in all_hosts if host not in attention_hosts]
-        if not attention_hosts:
-            title = f'{len(passed_hosts)} 个网址通过连接检查'
+        hosts = {p.get('target'): _host(p) for p in primary}
+        all_targets = list(hosts)
+        attention = {p.get('target') for c, members in categories.items() if c != 'ok' for p in members}
+        passed = [t for t in all_targets if t not in attention]
+        if not attention:
+            title = f'{len(passed)} 个网址通过连接检查'
         else:
             issue_categories = [category for category in categories if category != 'ok']
-            prefix = f'{len(passed_hosts)} 个网址通过检查，' if passed_hosts else ''
-            count = len(attention_hosts)
+            prefix = f'{len(passed)} 个网址通过检查，' if passed else ''
+            count = len(attention)
             specific = {
                 'body_timeout': f'{count} 个网址下载超时',
                 'size_limit': f'{count} 个网址达到下载量上限',
@@ -247,11 +324,17 @@ def assess(sample):
                 'http_error': f'{count} 个网址返回 HTTP 错误',
             }
             title = prefix + (specific.get(issue_categories[0], f'{count} 个网址未完成检查') if len(issue_categories) == 1 else f'{count} 个网址需要查看')
+        if system_targets and system_targets == set(all_targets):
+            title = '经系统代理：' + title
         parts = []
-        if passed_hosts:
-            parts.append('通过连接检查：' + '、'.join(passed_hosts) + '。')
-        if attention_hosts:
-            parts.append('需要查看：' + '、'.join(attention_hosts) + '。按各项错误说明逐项处理。')
+        if passed:
+            parts.append('通过连接检查：' + '、'.join(hosts[t] for t in passed) + '。')
+        if attention:
+            parts.append('需要查看：' + '、'.join(hosts[t] for t in all_targets if t in attention) + '。按各项错误说明逐项处理。')
+        if system_targets:
+            parts.append('已确认系统代理的网址按该代理路径判断，未指定代理的结果保留作对照。')
+        if needs_proxy:
+            parts.append(f'{len(needs_proxy)} 个网址本轮仅经系统代理取得响应。')
         parts.append('本次没有测试 App 登录、聊天、上传和视频通话。')
         explanation = ''.join(parts)
         next_action = 'observe' if level == 'ok' else 'help' if '429' in categories else 'recheck'
@@ -260,7 +343,7 @@ def assess(sample):
     if not local_known:
         explanation += ' 部分本机配置读取失败或没有记录，请在侧栏「原始信息」查看具体命令。'
     explicit = [p for p in probes if p.get('route') == 'explicit_proxy']
-    proxy_status = 'info' if not explicit else 'ok' if all(p.get('status') == 'ok' for p in explicit) else 'warn' if any(p.get('http_code') for p in explicit) else 'error'
+    proxy_status = 'info' if not explicit else 'ok' if all(_category(p, _code(p, evidence)) == 'ok' for p in explicit) else 'warn' if any(p.get('http_code') for p in explicit) else 'error'
     dns_items = [f for key, f in facts.items() if str(key).startswith('dns_lookup_')]
     checks = [
         dict(id='local', label='本机网络设置', status='ok' if local_known else 'unknown', detail='读取网络接口、路由、系统代理和 VPN 设置，确认电脑当前使用的网络配置。'),
@@ -339,8 +422,8 @@ def _session_pattern(states):
     transitions = sum(a != b for a, b in zip(states, states[1:]))
     if transitions == 0:
         if states[0]:
-            return 'stable_ok', '观察期间持续可达', 'ok', '每轮检查的全部网址及路径均可达。'
-        return 'persistent_fail', '每轮均有连接失败', 'error', '每轮至少有一项网址或路径检查失败。'
+            return 'stable_ok', '观察期间持续可达', 'ok', '每轮各网址用于判断的路径均达到网络可达标准。'
+        return 'persistent_fail', '每轮均有连接失败', 'error', '每轮至少一个网址在用于判断的路径上未达到网络可达标准。'
     if transitions > 1:
         return 'intermittent', '连接时好时坏', 'warn', '观察期间多次在全部可达与出现失败之间切换。'
     if states[-1]:
@@ -352,7 +435,7 @@ def _session_scope(failed_targets, compared_routes, failed_rounds, all_failed_ro
     if not failed_rounds:
         return 'none', '没有观察到失败。'
     if all_failed_rounds * 2 > failed_rounds:
-        return 'all_targets', '多数失败轮次中，所有受测网址在各条受测路径上都失败，可先排查本机网络及出口。'
+        return 'all_targets', '多数失败轮次中，多个网址在所有受测路径上均未通过。请结合 HTTP 和 curl 结果区分网站响应问题与本机连接问题。'
     if compared_routes == {'explicit_proxy'}:
         return 'proxy_path_only', '失败仅出现在指定代理的路径，同轮同一网址的另一条路径可达。'
     if compared_routes == {'no_explicit_proxy'}:
@@ -435,6 +518,9 @@ def _session_notes(samples, events):
     def title(i):
         if 0 <= i < len(dated):
             sample = dated[i][1]
+            # 旧快照的标题可能把已验证系统代理的网址按无代理路径判错。
+            if any(trusted_system_probe(sample, p) for p in sample.get('probes') or []):
+                return assess(sample)['title']
             return (sample.get('summary') or {}).get('title') or assess(sample)['title']
         return None
 
@@ -454,21 +540,30 @@ def assess_session(samples, events):
     observations = defaultdict(list)
     states, triggers = [], []
     failed_targets, compared_routes = set(), set()
-    failed_rounds = all_failed_rounds = 0
+    failed_rounds = all_failed_rounds = comparison_failures = 0
+    system_observed = False
+    qualified_responses = set()
     for index, sample in enumerate(samples):
-        results = {}
+        results, judged = {}, {}
         for probe in sample.get('probes') or []:
             target, route = probe.get('target'), probe.get('route')
             if not target or not route:
                 continue
             category, reachable = probe_outcome(probe, sample.get('evidence') or [])
             results[target, route] = reachable
+            if comparison_only(sample, probe):
+                comparison_failures += not reachable
+            else:
+                judged[target, route] = reachable
+                system_observed = system_observed or trusted_system_probe(sample, probe)
+                if reachable and category != 'ok':
+                    qualified_responses.add(category)
             observations[f'{target}|{route}'].append((index, reachable, category, probe.get('latency_ms')))
-        state = all(results.values()) if results else None
+        state = all(judged.values()) if judged else None
         if state is False:
             failed_rounds += 1
-            all_failed_rounds += not any(results.values())
-            for (target, route), reachable in results.items():
+            all_failed_rounds += len({t for t, _ in results}) > 1 and not any(results.values())
+            for (target, route), reachable in judged.items():
                 if not reachable:
                     failed_targets.add(target)
                     other = 'no_explicit_proxy' if route == 'explicit_proxy' else 'explicit_proxy'
@@ -480,6 +575,19 @@ def assess_session(samples, events):
         states.append(state)
     pattern, title, level, explanation = _session_pattern(states)
     scope, scope_explanation = _session_scope(failed_targets, compared_routes, failed_rounds, all_failed_rounds)
+    if system_observed:
+        explanation += '已确认系统代理的网址按系统代理路径判断。'
+        if comparison_failures:
+            explanation += '未指定代理的对照出现过失败，逐路径统计保留了这些结果。'
+        if not failed_rounds:
+            scope_explanation = '用于判断的路径均可达。'
+    if qualified_responses:
+        caveats = {'407': '代理要求认证（HTTP 407），目标网站访问尚未验证',
+                   '401': 'HTTP 401 需登录', '403': 'HTTP 403 拒绝访问', '429': 'HTTP 429 限流',
+                   'redirect': '重定向后的页面未检查', 'size_limit': '触及下载上限'}
+        explanation += '可达统计中包含' + '、'.join(caveats[c] for c in sorted(qualified_responses)) + '。'
+        if pattern == 'stable_ok':
+            title, level = '持续收到响应，部分访问结果需核对', 'warn'
     if pattern == 'insufficient':
         scope, scope_explanation = 'none', '缺少完整观察结果，暂不判断故障范围。'
     return dict(sample_count=len(samples), started=samples[0].get('timestamp') if samples else None,

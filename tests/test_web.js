@@ -93,12 +93,20 @@ const unknownRendered=sandbox.$('runtime-clients').children;
 assert.match(JSON.stringify(unknownRendered.find(n=>n.cls==='runtime-client')),/无法确认运行状态/);
 const inactiveUnknownCheck=unknownRendered.find(n=>n.cls==='runtime-inactive');
 assert.equal(inactiveUnknownCheck.children[0].text,'未运行的代理软件（2）：Stash、Shadowrocket');
+const customOwner={app:'custom-proxy-core',running:true,status:'unsupported',listener_ports:[7897,1080],
+ listener_processes:['custom-proxy-core'],reason:'已检测到进程 custom-proxy-core 正在监听本机代理端口。',
+ manual_steps:['在软件内核对连接日志。']};
+sandbox.renderProxyRuntime({clients:[customOwner]});
+const ownerText=JSON.stringify(sandbox.$('runtime-clients').children);
+for(const label of ['custom-proxy-core','监听端口 7897、1080','控制接口未适配','在软件内核对连接日志。'])assert(ownerText.includes(label));
+assert.doesNotMatch(ownerText,/模式未取得|策略组当前选择|未取得连接快照|实际连接 · 0 条/);
 vm.runInContext(section('  function isFakeIP(', '  function renderProbes(')+section('  function proxyChoiceState(', '  function validateSettingsDialog('),sandbox);
 for(const address of ['198.18.0.0','198.19.255.255'])assert(sandbox.isFakeIP(address));
 for(const address of ['198.17.255.255','198.20.0.0','198.18.0.256',''])assert(!sandbox.isFakeIP(address));
 const detected={system_status:'ok',system:['http://127.0.0.1:7897'],listeners:['socks5h://[::1]:1080']};
 assert.match(sandbox.proxyChoiceState(detected,'').summary,/自动跟随系统代理（已识别 127.0.0.1:7897）/);
 assert.equal(sandbox.proxyChoiceState(detected,'').trial,'');
+assert.match(sandbox.proxyChoiceState({...detected,system:[...detected.system,'socks5h://127.0.0.1:1080']},'').summary,/7897、127\.0\.0\.1:1080/);
 const listenerOnly={...detected,system:[]};
 assert.equal(sandbox.proxyChoiceState(listenerOnly,'').trial,detected.listeners[0]);
 assert.match(sandbox.proxyChoiceState({system_status:'ok'},'').summary,/未启用系统代理/);
@@ -172,13 +180,44 @@ const kpis=JSON.parse(JSON.stringify(sandbox.systemKpis(kpiSample,{})));
 assert.deepEqual(kpis.map(({label,value,note,tone})=>[label,value,note,tone]),[
  ['默认接口','en0','网关 192.0.2.1','ok'],
  ['DNS 服务器','192.0.2.53','2001:db8::53 等 2 项','ok'],
- ['系统代理','已启用','HTTP / HTTPS / SOCKS :7890 :1080','ok'],
+ ['系统代理','端口 7890、1080','HTTP / HTTPS / SOCKS','ok'],
  ['本机代理软件','Clash','规则模式','ok'],
  ['VPN / TUN','1 个隧道接口','接口用途未确认','warn'],
 ]);
+const sharedPortProxy={HTTPEnable:'1',HTTPPort:7897,HTTPSEnable:'1',HTTPSPort:'7897',SOCKSEnable:'1',SOCKSPort:'7897'};
+assert.equal(sandbox.systemKpis({fingerprint:{'系统代理':sharedPortProxy}})[2].value,'端口 7897');
+vm.runInContext(section('  function probeOutcome(', '  function renderHeroTargets('),sandbox);
+const proxyOK={target:'https://example.test/',route:'explicit_proxy',system_proxy_for_target:true,status:'ok',http_code:200,returncode:0};
+const directFailed={target:proxyOK.target,route:'no_explicit_proxy',status:'error',http_code:0,returncode:35};
+const pair=[directFailed,proxyOK];
+sandbox.statusLevel=x=>x;
+assert.equal(sandbox.probeRouteLabel(directFailed,pair),'未指定代理（对照）');
+assert.equal(sandbox.probeRouteLabel(proxyOK,pair),'系统代理');
+assert.match(sandbox.probeOutcome(directFailed),/TLS/);
+assert.equal(sandbox.targetResult(pair).level,'ok');
+assert.equal(sandbox.probeTone({...proxyOK,status:'warn',returncode:28}),'warn');
+assert.equal(sandbox.probeTone(directFailed),'error');
+assert.match(sandbox.targetResult(pair).label,/系统代理.*HTTP 200/);
+assert.equal(sandbox.targetResult([directFailed,{...proxyOK,target:'https://other.test/'}]).level,'warn');
+assert.equal(sandbox.targetResult([{...directFailed,http_code:200,status:'ok'},{...proxyOK,http_code:0,returncode:7,status:'error'}]).level,'error');
+const manual={...proxyOK,system_proxy_for_target:false,proxy_source:'manual'};
+assert.equal(sandbox.targetResult([directFailed,manual]).level,'warn');
+assert.equal(sandbox.probeRouteLabel(manual,[directFailed,manual]),'手动对照代理');
+assert.equal(sandbox.probeRouteLabel(directFailed,[directFailed,manual]),'未指定代理');
 assert.match(kpis[2].title,/HTTP 7890 · HTTPS 7890 · SOCKS 1080/);
 assert.equal(sandbox.systemKpis({facts:[{id:'dns',value:'1.1.1.1、8.8.8.8、9.9.9.9'}]})[1].title,'1.1.1.1 · 8.8.8.8 · 9.9.9.9');
 const manualKpi=sandbox.systemKpis({}, {software:'Stash',mode:'global'})[3];
+const ownerKpi=sandbox.systemKpis({proxy_runtime:{clients:[{app:'Tailscale',running:true,status:'unsupported'},customOwner]}})[3];
+assert.equal(ownerKpi.value,'custom-proxy-core');
+assert.equal(ownerKpi.note,'监听端口 7897、1080 · 另有 1 项');
+assert.equal(sandbox.systemKpis({proxy_runtime:{clients:[{app:'Surge',running:true,status:'unsupported'}]}})[3].note,'已检测到进程');
+const appAndCore={app:'Clash Verge Rev',status:'ok',running:true,mode:'rule',listener_ports:[7897],
+ listener_processes:['verge-mihomo'],reason:'verge-mihomo 正在监听系统代理端口 7897。'};
+const knownKpi=sandbox.systemKpis({proxy_runtime:{clients:[appAndCore]}})[3];
+assert.match(knownKpi.title,/Clash Verge Rev · verge-mihomo · 监听端口 7897 · 规则模式/);
+sandbox.$('runtime-kind').value='overview';
+sandbox.renderProxyRuntime({clients:[appAndCore]});
+assert.match(JSON.stringify(sandbox.$('runtime-clients').children),/verge-mihomo 正在监听系统代理端口 7897/);
 assert.equal(manualKpi.value,'Stash');
 assert.equal(manualKpi.note,'手动补充 · 全局模式');
 assert.equal(sandbox.systemKpis({proxy_runtime:{clients:[{app:'Stash',running:false,status:'unknown'}]}})[3].note,'运行状态未确认');
@@ -242,7 +281,7 @@ vm.runInContext(section('  function snapshotChanges(', '  function renderSampleC
    targets:{'https://one.example/|explicit_proxy':{success_rate:2/3,longest_fail_streak:1,latency:{p50:0,p95:null}}},
    triggers:[{timestamp:'12:30',changes:['策略组变化']}]},3);
  const conclusion=JSON.stringify(test.$('session-conclusion').children);
- for(const value of ['连接时好时坏','仅指定代理失败','https://one.example/','指定本机代理','成功率 66.7%','最长连续失败 1 轮','P50 0 毫秒','P95 未取得','12:30 · 策略组变化'])assert(conclusion.includes(value),value);
+ for(const value of ['连接时好时坏','仅指定代理失败','https://one.example/','指定本机代理','网络可达率 66.7%','最长连续失败 1 轮','P50 0 毫秒','P95 未取得','12:30 · 策略组变化'])assert(conclusion.includes(value),value);
  test.renderRepairs({assessment:{snapshot_note:'单次快照'},remedies:[{title:'刷新 DNS 缓存',risk:'低',evidence:'解析失败',
    explanation:'重新查询',gui_steps:['打开设置'],commands:[{cmd:'示例命令',needs_admin:true,note:'刷新缓存'}],undo:'恢复原值',verify:'重新检查'}]});
  assert.equal(test.$('snapshot-note').textContent,'单次快照');

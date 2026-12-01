@@ -1,5 +1,5 @@
 import unittest
-from netlens.diagnosis import assess
+from netlens.diagnosis import assess, trusted_system_probe
 
 
 def sample(code=0, http=200, status='ok', route='no_explicit_proxy', target='https://example.com/'):
@@ -131,6 +131,74 @@ class DiagnosisTests(unittest.TestCase):
         self.assertEqual(check['status'], 'info')
         self.assertEqual(check['status_text'], '未设置，已跳过')
         self.assertNotIn('curl 0', assess(sample())['issues'][0]['search_terms'])
+
+
+class ConfiguredProxyDiagnosis(unittest.TestCase):
+    def setUp(self):
+        self.data = sample(35, 0, 'error')
+        self.proxy = sample(route='explicit_proxy')['probes'][0]
+        self.proxy.update(proxy_source='system', proxy_address='http://127.0.0.1:7897')
+        self.data['probes'].append(self.proxy)
+        self.fields = dict(HTTPSEnable='1', HTTPSProxy='127.0.0.1', HTTPSPort='7897')
+        self.data['fingerprint'] = {'系统代理': self.fields}
+
+    def test_system_download_overrides_direct_transport_failures_for_same_url(self):
+        self.data['probes'] += sample(28, 0, 'error', target='https://other.example/')['probes']
+        self.data['probes'].append(dict(self.proxy, target='https://other.example/'))
+        result = assess(self.data)
+        self.assertEqual(result['level'], 'ok')
+        self.assertIn('经系统代理', result['title'])
+        self.assertIn('2 个网址', result['explanation'])
+        self.assertEqual([(i['id'], i['level']) for i in result['issues']], [('app_proxy_hint', 'info')])
+        self.assertEqual(len(result['issues'][0]['targets']), 2)
+
+    def test_working_proxy_does_not_cover_a_different_target(self):
+        self.data['probes'] += sample(60, 0, 'error', target='https://other.example/')['probes']
+        result = assess(self.data)
+        self.assertEqual(result['level'], 'warn')
+        self.assertEqual(result['issues'][0]['id'], 'certificate')
+        self.assertEqual(result['issues'][0]['targets'], ['https://other.example/'])
+
+    def test_manual_different_port_unknown_and_tun_do_not_override_direct(self):
+        for fields, change in [
+            (self.fields, dict(proxy_source='manual', proxy_address='http://127.0.0.1:7890')),
+            (self.fields, dict(system_proxy_for_target=False)),
+            (dict(HTTPEnable=1, HTTPProxy='127.0.0.1', HTTPPort=7897), {}),
+            ({}, {}),
+        ]:
+            with self.subTest(fields=fields, change=change):
+                data = {**self.data, 'fingerprint': {'系统代理': fields, 'IPv4 默认路由': {'interface': 'utun5'}},
+                        'probes': [self.data['probes'][0], {**self.proxy, **change}]}
+                self.assertEqual(assess(data)['level'], 'warn')
+                self.assertIn('tls', [i['id'] for i in assess(data)['issues']])
+
+    def test_legacy_exceptions_reparsed_before_authorizing_proxy(self):
+        raw = """<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.internal.test
+  }
+  HTTPSEnable : 1
+  HTTPSProxy : 127.0.0.1
+  HTTPSPort : 7897
+}"""
+        self.fields.update(ExceptionsList='<array> {')
+        self.assertFalse(trusted_system_probe(self.data, self.proxy))
+        self.data['evidence'] = [dict(id='proxy', status='ok', output=raw)]
+        self.assertTrue(trusted_system_probe(self.data, self.proxy))
+        self.assertFalse(trusted_system_probe(self.data, dict(self.proxy, target='https://one.internal.test/')))
+
+    def test_system_failures_and_http_limits_survive_successful_direct(self):
+        self.data['probes'][0] = sample()['probes'][0]
+        for curl, http, category in [(7, 0, 'tcp'), (28, 200, 'body_timeout'), (0, 407, '407'), (0, 503, 'server')]:
+            self.proxy.update(returncode=curl, http_code=http, status='warn' if http else 'error')
+            result = assess(self.data)
+            self.assertIn(result['level'], ('error', 'warn'))
+            self.assertEqual(result['issues'][0]['id'], category)
+            self.assertIn('系统代理', result['title'])
+
+    def test_different_urls_on_same_host_count_separately(self):
+        self.data['probes'] += sample(target='https://example.com/download')['probes']
+        self.assertIn('2 个网址通过连接检查', assess(self.data)['title'])
 
 
 if __name__=='__main__':

@@ -11,13 +11,14 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
-from .collector import MAX_TARGETS, detect_local_proxies
-from .diagnosis import assess, assess_session, describe_change
+from .collector import DEFAULT_TARGETS, MAX_TARGETS, PROBE_FINDING_TITLES, detect_local_proxies, probe_findings
+from .diagnosis import annotate_system_paths, assess, assess_session, describe_change
 from .remedies import remedies
 from .report import export_report, reject_credentials, validate_manual_proxy
 
 
 DEFAULT_PREFS = dict(targets=None, extra_proxy='', include_logs=False, interval=30, duration=600)
+_OLD_DEFAULT_TARGETS = ['https://www.apple.com/', 'https://www.baidu.com/', 'https://chatgpt.com/']
 
 
 def now():
@@ -27,6 +28,10 @@ def now():
 def present_sample(sample, session=None):
     """Apply current explanations to legacy evidence without rewriting saved files."""
     result = copy.deepcopy(sample)
+    annotate_system_paths(result)
+    if result.get('probes') and any(f.get('title') in PROBE_FINDING_TITLES for f in result.get('findings', [])):
+        result['findings'] = [f for f in result['findings'] if f.get('title') not in PROBE_FINDING_TITLES]
+        result['findings'].extend(probe_findings(result))
     result['assessment'] = assess(result)
     result['remedies'] = remedies(result, session)
     result['summary'] = {**result.get('summary', {}),
@@ -214,16 +219,22 @@ class Manager:
     def _load_prefs(self):
         try:
             saved = json.loads((self.directory / 'prefs.json').read_text(encoding='utf-8'))
+            if isinstance(saved, dict) and not saved.pop('custom_targets', False) and saved.get('targets') == _OLD_DEFAULT_TARGETS:
+                saved['targets'] = DEFAULT_TARGETS.copy()
             return self._validated_prefs(saved, DEFAULT_PREFS)
         except (OSError, ValueError):
             return DEFAULT_PREFS.copy()
 
     def _save_prefs(self, prefs):
         path = self.directory / 'prefs.json'
+        stored = prefs.copy()
+        # 用户升级后也可以主动选回旧三站；再次启动时应保留这次选择。
+        if prefs['targets'] == _OLD_DEFAULT_TARGETS:
+            stored['custom_targets'] = True
         try:
             if not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o777 == 0o600:
                 saved = json.loads(path.read_text(encoding='utf-8'))
-                if saved == prefs and self._validated_prefs(saved, DEFAULT_PREFS) == prefs:
+                if saved == stored:
                     self.prefs = prefs
                     return
         except (OSError, ValueError):
@@ -232,7 +243,7 @@ class Manager:
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.directory, prefix='.prefs-', delete=False) as f:
                 temporary = Path(f.name)
-                json.dump(prefs, f, ensure_ascii=False)
+                json.dump(stored, f, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
             temporary.replace(path)
@@ -440,7 +451,8 @@ class Manager:
                         continue
             presented = present_sample(latest) if latest else {}
             summary = presented.get('summary', {'title': '尚无完成的检查', 'level': 'unknown'})
-            issues = [i for i in presented.get('assessment', {}).get('issues', []) if i.get('id') != 'app_check']
+            issues = [i for i in presented.get('assessment', {}).get('issues', [])
+                      if i.get('level') in ('warn', 'error') and summary['level'] in ('warn', 'error')]
             headline = summary['title']
             if issues:
                 issue = issues[0]

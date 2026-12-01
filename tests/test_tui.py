@@ -301,6 +301,35 @@ class TUITest(unittest.TestCase):
         self.ui.action("v", {})
         self.assertIn("已结束的短连接可能未返回", self.text(dict(samples=[sample])))
 
+    def test_unknown_listener_precedes_running_client_and_has_manual_steps(self):
+        owner = dict(app="custom-proxy-core", running=True, status="unsupported", listener_ports=[7897],
+                     listener_processes=["custom-proxy-core"], reason="已检测到本机代理监听进程。",
+                     manual_steps=["在软件内核对连接日志。"])
+        record = snapshot()
+        record["proxy_runtime"] = dict(clients=[dict(app="Tailscale", running=True, status="unsupported"), owner])
+        state = dict(samples=[record])
+        overview = self.text(state)
+        self.assertIn("本机代理软件：custom-proxy-core · 监听端口 7897", overview)
+        self.assertNotIn("未取得代理运行状态", overview)
+        self.ui.action("8", state)
+        for view in ("groups", "connections"):
+            self.ui.proxy_view = view
+            detail = self.text(state)
+            self.assertIn("custom-proxy-core · 监听端口 7897 · 控制接口未适配", detail)
+            self.assertIn("手动查看：在软件内核对连接日志。", detail)
+            self.assertNotIn("策略组当前选择 · 0 组", detail)
+            self.assertNotIn("已结束的短连接可能未返回", detail)
+
+    def test_verified_controller_shows_owner_process_separately_from_client_name(self):
+        sample = snapshot()
+        sample["proxy_runtime"] = dict(clients=[dict(app="Clash Verge Rev", status="ok", running=True,
+            mode="rule", listener_ports=[7897], listener_processes=["verge-mihomo"],
+            reason="verge-mihomo 正在监听系统代理端口 7897。", groups=[], connections=[], connection_count=0)])
+        self.ui.page = 8
+        detail = self.text(dict(samples=[sample]))
+        self.assertIn("Clash Verge Rev · 监听端口 7897 · 已读取 · 规则模式", detail)
+        self.assertIn("verge-mihomo 正在监听系统代理端口 7897", detail)
+
     def test_overview_g_saves_manual_proxy_and_displays_source(self):
         self.assertIn("按 G 手动补充", self.text({}))
         self.ui.prompt = Mock(side_effect=["Stash", "pac", "东京", "DOMAIN,example.test"])

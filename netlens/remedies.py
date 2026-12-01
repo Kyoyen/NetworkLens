@@ -3,7 +3,8 @@ import ipaddress
 import re
 from urllib.parse import urlsplit
 
-from .diagnosis import probe_outcome
+from .collector import validate_proxy
+from .diagnosis import comparison_only, probe_outcome, tested_proxy_address, trusted_system_probe
 
 
 def _command(cmd, note, admin=False):
@@ -38,18 +39,26 @@ def _local_port(address):
         return None
 
 
+def _command_address(address):
+    """旧记录中的地址用于命令前，重新验证协议并仅保留回环主机和端口。"""
+    try:
+        parsed = urlsplit(validate_proxy(address))
+        host = parsed.hostname
+        if not host or '%' in host:
+            return ''
+        host = f'[{host}]' if ':' in host else host
+        return f'{parsed.scheme}://{host}:{parsed.port}'
+    except (ValueError, TypeError):
+        return ''
+
+
 def _responding_proxy_ports(probes, test_address):
     """返回收到过 HTTP 响应的本机端口；旧记录端口不明时返回 None。"""
     ports = set()
     for probe in probes:
         if probe.get('route') != 'explicit_proxy' or int(probe.get('http_code') or 0) <= 0:
             continue
-        address = probe.get('proxy_address')
-        if not address:
-            label = probe.get('label')
-            match = re.fullmatch(r'(?:指定本机代理 |通过本机代理（(?:手动填写|系统设置)）)(\S+)', label) if isinstance(label, str) else None
-            address = match[1] if match else test_address
-        port = _local_port(address)
+        port = _local_port(tested_proxy_address(probe, test_address))
         if not port:
             return None
         ports.add(port)
@@ -86,8 +95,10 @@ def remedies(sample, session=None):
         result.append(dict(id=id, title=title, evidence=observed, gui_steps=steps,
                            commands=commands, risk=risk, undo=undo, verify=verify, explanation=impact))
 
+    probes = sample.get('probes') or []
+    test_address = facts.get('proxy_test', {}).get('value')
     ports = _listener_ports(fingerprint.get('TCP 监听地址'))
-    responding = _responding_proxy_ports(sample.get('probes') or [], facts.get('proxy_test', {}).get('value'))
+    responding = _responding_proxy_ports(probes, test_address)
     listener_source = 'netstat_listeners' if 'netstat_listeners' in by_id else 'listeners'
     if not read_ok(listener_source) or facts.get('listeners', {}).get('level') == 'unknown':
         ports = None
@@ -116,30 +127,49 @@ def remedies(sample, session=None):
     route = fingerprint.get('IPv4 默认路由')
     interface = route.get('interface', '') if isinstance(route, dict) else None
     processes = fingerprint.get('可见代理进程')
-    if (isinstance(interface, str) and re.fullmatch(r'(?:utun|tun|tap)\d+', interface)
+    http_reply = any(p.get('http_code') for p in probes)
+    working_targets = set()
+    failures = {}
+    direct_dns = set()
+    pairs = {}
+    for probe in probes:
+        target = probe.get('target')
+        if not target:
+            continue
+        category, reachable = probe_outcome(probe, evidence)
+        pairs.setdefault(target, {})[probe.get('route')] = (category, reachable, probe)
+        if reachable and category != '407':
+            working_targets.add(target)
+        if not reachable and not comparison_only(sample, probe):
+            failures.setdefault(category, set()).add(target)
+            if category == 'dns' and probe.get('route') == 'no_explicit_proxy':
+                direct_dns.add(target)
+
+    # 单站受限、不同路径获得的 HTTP 错误、单个 VPN 接口都不足以推断整机断网。
+    direct_hosts = set()
+    for target, routes in pairs.items():
+        if 'no_explicit_proxy' in routes:
+            try:
+                host = urlsplit(target).hostname
+            except ValueError:
+                continue
+            if host:
+                direct_hosts.add(host)
+    connect_errors = {'tcp', 'timeout'}
+    direct_tcp = (len(direct_hosts) >= 2 and not http_reply
+                  and all('no_explicit_proxy' in routes for routes in pairs.values())
+                  and all(category in connect_errors for routes in pairs.values() for category, _, _ in routes.values()))
+    tunnel_default = isinstance(interface, str) and re.fullmatch(r'(?:utun|tun|tap)\d+', interface)
+    if (direct_tcp and tunnel_default
             and isinstance(processes, list) and not processes and read_ok('route4') and read_ok('processes')):
-        add('tunnel_route', '重新连接可能残留的 VPN 隧道',
-            f'IPv4 默认路由经过 {interface}，进程列表中未匹配到常见代理或 VPN 软件。',
+        add('tunnel_route', '核对 VPN 隧道并重新连接',
+            f'多个网站连接失败，IPv4 默认路由经过 {interface}，进程列表未匹配到常见 VPN 或代理软件。',
             ['在 VPN 或代理软件中断开连接，退出并重新打开软件。连接仍异常时再重连 Wi-Fi。', _WIFI_GUI],
             [_WIFI_POWER.copy()], '中', '重新连接原 Wi-Fi，按原设置连接 VPN 或开启隧道模式。',
             '断开隧道后再次检查，默认路由应回到物理网卡；重新连接后再验证原网址。',
             '重连会中断当前会话；其他 VPN 软件也可能合法使用该隧道。')
 
-    failures = {}
-    reachable_targets = set()
-    pairs = {}
-    for probe in sample.get('probes') or []:
-        target = probe.get('target')
-        if not target:
-            continue
-        category, reachable = probe_outcome(probe, evidence)
-        pairs.setdefault(target, {})[probe.get('route')] = (category, reachable)
-        if reachable:
-            reachable_targets.add(target)
-        else:
-            failures.setdefault(category, set()).add(target)
-
-    if failures.keys() == {'dns'} and reachable_targets - failures['dns']:
+    if failures.keys() == {'dns'} and direct_dns - working_targets and working_targets - direct_dns:
         add('dns_failure', '刷新 DNS 缓存并验证解析',
             '失败项均为 DNS 解析失败，同轮有其他网址可达。',
             ['系统设置 → 网络 → 当前网络服务 → 详细信息 → DNS，记录当前设置；刷新缓存无效时再临时更换解析器。'],
@@ -152,59 +182,84 @@ def remedies(sample, session=None):
     # A failed command, truncated output, or an absent fingerprint alone cannot establish a missing route.
     missing_route = (interface == ''
                      and 'not in table' in route_record.get('error', '').lower())
-    direct_tcp = pairs and not reachable_targets and all(routes.get('no_explicit_proxy', (None,))[0] in ('tcp', 'timeout')
-                               for routes in pairs.values())
-    if direct_tcp or missing_route:
-        add('renew_network', '重新连接 Wi-Fi 并续租 DHCP',
+    if (direct_tcp and not tunnel_default) or (missing_route and not http_reply):
+        add('renew_network', '检查当前网络连接与 DHCP 租约',
             '路由查询明确报告没有 IPv4 默认路由。' if missing_route else '所有网址在未指定代理时均连接失败或超时。',
-            [_WIFI_GUI, '系统设置 → 网络 → Wi-Fi → 详细信息 → TCP/IP → 续租 DHCP 租约。',
+            ['若正在使用无线网络：' + _WIFI_GUI, '系统设置 → 网络 → 当前网络服务 → 详细信息 → TCP/IP。使用 DHCP 时才续租。',
              '在浏览器打开 http://captive.apple.com，检查是否出现当前网络的登录页。'],
             [_command('sudo ipconfig set en0 DHCP', _INTERFACE + '仅在该接口原本使用 DHCP 时执行。', True)],
             '中', '重新连回原 Wi-Fi；若曾手动设置 IP，则按原记录恢复地址、网关和子网掩码。',
             '再次检查时出现 IPv4 默认路由，原先超时或连接失败的网址恢复可达。',
             '续租期间连接会短暂中断，分配到的局域网地址可能变化。')
 
-    directions = set()
+    failed_proxies = []
+    working_proxies = []
+    complete = {'ok', 'redirect', 'size_limit'}
     for routes in pairs.values():
-        if 'explicit_proxy' in routes and 'no_explicit_proxy' in routes:
-            directions.add((routes['explicit_proxy'][1], routes['no_explicit_proxy'][1]))
-    if (False, True) in directions:
-        add('proxy_path_failure', '检查代理节点和规则模式', '同一网址未指定代理时可达，指定本机代理时失败。',
-            ['代理软件 → 节点或策略组 → 记录原节点，再切换节点复测；也可单独切换规则模式后复测。',
-             '系统设置 → 网络 → 当前网络服务 → 详细信息 → 代理，记录原开关，临时关闭系统代理后验证原应用。'],
-            [], '中', '恢复原节点、规则模式和系统代理开关。', '指定本机代理后同一网址也能收到可达响应。',
-            '切换节点或关闭代理可能改变其他应用的出口，现有连接可能中断。')
-    if (True, False) in directions:
-        add('direct_path_failure', '让故障应用使用已验证的代理路径', '同一网址指定本机代理时可达，未指定时失败。',
-            ['应用 → 网络或代理设置 → 有 HTTP 监听时，填入 http://127.0.0.1:<端口>，端口以代理软件显示为准。',
-             '应用无法单独设代理时，可在代理软件中启用 TUN 或增强模式后复测。'],
-            [_command('export https_proxy="http://127.0.0.1:<端口>"',
-                      '将 <端口> 替换为代理软件的 HTTP 端口；仅影响当前终端及随后启动的程序。')],
-            '中', '恢复应用代理和隧道模式原设置；终端恢复原变量值，原来未设置时执行 unset https_proxy。',
-            '按新设置重新启动故障应用并重做原操作，指定代理路径的探测应继续可达。',
-            '两条路径的差异提示可试用代理；开启 TUN 还会改变其他应用的路由。')
+        if 'explicit_proxy' not in routes or 'no_explicit_proxy' not in routes:
+            continue
+        pc, _, proxy_probe = routes['explicit_proxy']
+        dc, _, direct_probe = routes['no_explicit_proxy']
+        # 访问限制或服务端报错说明已经得到回应，不能据此推荐切换代理。
+        if dc in complete and not proxy_probe.get('http_code'):
+            failed_proxies.append(proxy_probe)
+        if pc in complete and not direct_probe.get('http_code'):
+            working_proxies.append(proxy_probe)
+    if failed_proxies:
+        steps = ['代理软件 → 网络或连接 → 核对本机监听地址、端口和协议，再查同一时间的连接日志。']
+        if any(trusted_system_probe(sample, p) for p in failed_proxies):
+            steps.append('系统设置 → 网络 → 当前网络服务 → 详细信息 → 代理，核对启用的地址和端口；连接日志指向节点失败时再切换节点复测。')
+        else:
+            steps.append('在当前检查页恢复自动跟随系统代理，重新检查同一网址，再比较所选对照端口的结果。')
+        add('proxy_path_failure', '核对失败的代理路径', '同一网址未指定代理时收到网站响应，指定本机代理时未收到 HTTP 响应。',
+            steps, [], '低', '如曾切换对照代理或节点，恢复原选择。', '再次通过相同代理请求该网址，应收到网站响应。',
+            '核对设置和日志只会读取配置。切换节点会影响共用该节点的应用。')
+    if working_proxies:
+        system = all(trusted_system_probe(sample, p) for p in working_proxies)
+        source = '系统代理' if system else '本轮指定的本机代理'
+        steps = (['如果 App 仍有故障，打开 App → 网络或代理设置，选择「使用系统代理」，再重试原操作。']
+                 if system else ['如果 App 仍有故障，打开 App → 网络或代理设置，核对它是否使用本轮测试的代理协议、地址和端口。'])
+        commands = []
+        if not system:
+            # 每种目标协议只在端点唯一时给出可复制的终端命令。
+            endpoints = {}
+            for p in working_proxies:
+                protocol = p['target'].partition('://')[0].lower()
+                address = _command_address(tested_proxy_address(p, test_address))
+                endpoints.setdefault(protocol, set()).add(address)
+            for protocol, values in sorted(endpoints.items()):
+                if protocol not in ('http', 'https') or len(values) != 1 or '' in values:
+                    continue
+                address, = values
+                steps.append(f'访问 {protocol.upper()} 网址时，可在支持自定义代理的 App 内试用 {address}。')
+                commands.append(_command(f'export {protocol}_proxy="{address}"',
+                                         '仅在需要的终端窗口中试用。只影响读取该变量的后续命令。'))
+        add('direct_path_failure', '若 App 仍无法访问，核对它使用的代理',
+            f'同一网址经{source}已有响应，未指定代理时未收到 HTTP 响应。',
+            steps, commands, '低', '恢复 App 原代理设置。若临时设置了终端变量，关闭该终端窗口即可。',
+            '回到故障 App 重试原操作，观察能否访问。', 'App 已能使用时无需调整。单个 App 的代理设置只影响该应用。')
 
-    if failures.keys() & {'tls', 'certificate'}:
-        add('check_clock', '校对系统时间后重试安全连接', '本轮出现 TLS 握手或证书校验失败。',
-            ['系统设置 → 通用 → 日期与时间 → 核对时区并启用自动设置。'],
-            [_command('sudo sntp -sS time.apple.com', '需要能连接时间服务器；校时可能改变系统时间。', True)],
+    if failures.get('certificate', set()) - working_targets:
+        add('check_clock', '核对证书有效期和系统时间', '本轮连接在证书校验时失败，同一网址未在其他路径验证成功。',
+            ['系统设置 → 通用 → 日期与时间 → 对照当前日期、时间与时区。仅在显示有误时启用自动设置。'],
+            [_command('sudo sntp -sS time.apple.com', '仅在确认本机时间有误时校时。需要能连接时间服务器。', True)],
             '低', '在日期与时间中恢复原来的自动设置或时间服务器。', '再次检查时，TLS 或证书错误消失。',
             '系统时间偏差会影响证书有效期判断。时间正确而错误仍存在时，应继续检查证书链。')
 
     stale_vars = []
     environment = fingerprint.get('本进程代理变量')
-    if ports is not None and isinstance(environment, dict) and read_ok('environment'):
+    if ports is not None and responding is not None and isinstance(environment, dict) and read_ok('environment'):
         for name, value in environment.items():
             if isinstance(name, str) and name.lower() in ('http_proxy', 'https_proxy', 'all_proxy') and isinstance(value, str):
                 port = _local_port(value)
-                if port and port not in ports:
+                if port and port not in ports and port not in responding:
                     stale_vars.append(name)
     if stale_vars:
         add('stale_proxy_env', '清除终端中失效的本机代理变量',
-            '本进程继承的 ' + '、'.join(sorted(stale_vars)) + ' 指向未在当前用户监听列表中出现的本机端口。',
+            '本进程继承的 ' + '、'.join(sorted(stale_vars)) + ' 指向监听表中缺失、本轮也未收到响应的本机端口。',
             ['在终端检查 ~/.zshrc 中设置代理变量的行，记录原值；若每次启动都指向旧端口，可注释对应行。'],
-            [_command('unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY',
-                      '先记录原值。当前终端会清除所列变量，已经运行的应用保留原环境。')],
+            [_command('unset ' + ' '.join(sorted(stale_vars)),
+                      '先记录原值。此命令只清除指向上述端口的变量，已经运行的应用保留原环境。')],
             '低', '在当前终端恢复原变量值；若改过 ~/.zshrc，恢复原行并重新打开终端。',
             '从同一终端重新启动本工具再检查，应不再看到指向失效端口的变量。',
             '依赖这些变量的终端程序将改用其他代理设置或直接连接。')

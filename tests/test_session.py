@@ -135,3 +135,35 @@ class SessionEvidence(unittest.TestCase):
     def test_single_snapshot_note(self):
         self.assertEqual(assess(sample(0, [probe()]))['snapshot_note'],
                          '这是单次快照，无法判断偶发问题；如果故障时有时无，请使用持续观察。')
+
+class SystemProxyObservation(unittest.TestCase):
+    def setUp(self):
+        self.controls = [probe(ok=False), dict(probe(route=PROXY), system_proxy_for_target=True)]
+
+    def test_expected_split_is_stable_with_raw_failure_streak_and_current_note(self):
+        rows = [sample(i, self.controls) for i in range(3)]
+        result = assess_session(rows, [dict(timestamp=rows[1]['timestamp'], title='人工标记')])
+        self.assertEqual((result['pattern'], result['scope'], result['level']), ('stable_ok', 'none', 'ok'))
+        self.assertEqual(result['triggers'], [])
+        self.assertIn('对照', result['explanation'])
+        self.assertEqual(result['targets']['甲|' + DIRECT]['longest_fail_streak'], 3)
+        self.assertEqual(result['targets']['甲|' + PROXY]['success_rate'], 1)
+        self.assertEqual(result['notes'][0]['before'], assess(rows[1])['title'])
+
+    def test_failed_system_path_counts_even_if_control_works(self):
+        broken = [probe(), dict(probe(route=PROXY, ok=False), system_proxy_for_target=True)]
+        result = session(self.controls, broken, self.controls)
+        self.assertEqual((result['pattern'], result['scope']), ('intermittent', 'proxy_path_only'))
+        self.assertEqual(len(result['triggers']), 1)
+
+    def test_only_one_tested_target_cannot_implicate_the_whole_network(self):
+        self.assertEqual(session(*[[probe(ok=False)]] * 3)['scope'], 'single_target')
+
+    def test_proxy_authentication_means_a_response_not_site_success(self):
+        auth = [probe(ok=False), dict(probe(route=PROXY), system_proxy_for_target=True, http_code=407)]
+        result = session(auth, auth, auth)
+        self.assertEqual(result['pattern'], 'stable_ok')
+        self.assertEqual(result['level'], 'warn')
+        self.assertIn('407', result['explanation'])
+        self.assertIn('目标网站访问尚未验证', result['explanation'])
+        self.assertEqual(result['targets']['甲|' + PROXY]['success_rate'], 1)

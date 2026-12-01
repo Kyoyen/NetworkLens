@@ -18,6 +18,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from .proxy_clients import CLIENT_NAMES, identify_client, safe_process_name
+
 LIMIT = 2 * 1024 * 1024
 CLASH_INSTALL_ROOTS = (
     Path('/Applications/Clash Verge.app'),
@@ -32,6 +34,12 @@ MANUAL = {
  'Stash': ['打开 Stash，查看首页的规则／全局／直连模式。', '在策略组页面记录相关组当前选择；在「连接」中找到故障网址，查看命中规则和代理链。', '如果希望自动读取，在 Stash 设置中核对本机控制端口及外部访问状态；不要公开 API 密钥或开启不需要的局域网访问。'],
  'Clash Verge Rev': ['打开 Clash Verge Rev，在首页核对规则／全局／直连模式。', '在「代理」查看相关策略组选择，在「连接」找到故障网址并查看规则与代理链。', '在应用设置中核对外部控制器是否启用及本机地址；不要将密钥填入备注或报告。'],
  'Shadowrocket': ['打开 Shadowrocket 查看全局路由模式。', '查看所选节点，并在连接记录中找到故障网址，记录命中规则。', '此版本尚无经过验证的 Shadowrocket 本机控制接口，请手动补充上述文字；遮住订阅链接、账号与密钥。']}
+
+GENERIC_STEPS = [
+    '在软件中核对连接状态和代理模式。使用 VPN 或组网工具时，查看隧道和路由是否启用。',
+    '若软件提供节点、规则或分流设置，核对故障网址或 App 当前使用的选项。',
+    '重试故障操作，按时间在连接日志中查找对应请求。手动补充结果时请隐去账号、订阅链接和密钥。',
+]
 
 
 def scalar(value):
@@ -289,7 +297,7 @@ def _netstat_listener_pids(address, port):
 
 def client_status(app, status, reason, *, running=True):
     return dict(app=app, running=running, status=status, mode='', groups=[],
-                connections=[], reason=reason, manual_steps=MANUAL[app])
+                connections=[], reason=reason, manual_steps=MANUAL.get(app, GENERIC_STEPS).copy())
 
 
 def clash_snapshot(paths, home):
@@ -339,39 +347,71 @@ def clash_snapshot(paths, home):
         '未能验证本机控制端口或 Unix socket 的归属，请核对软件中的控制接口设置。')
 
 
-def collect_proxy_runtime(home=None):
-    home = Path(home or Path.home())
-    clients = []
-    processes = [name.strip() for name in process_output(['/bin/ps', '-axo', 'comm=']).splitlines()]
-    def config_only(app):
-        if processes:
-            return client_status(app, 'not_running', '未运行（仅发现本机配置）', running=False)
-        return client_status(app, 'unknown', '发现本机配置，当前无法读取进程列表，无法确认运行状态。', running=False)
+def stash_snapshot(stash):
+    try:
+        settings = {}
+        if stash.is_file():
+            with stash.open('rb') as preferences:
+                data = preferences.read(LIMIT + 1)
+            if len(data) > LIMIT:
+                raise ValueError('large')
+            settings = plistlib.loads(data)
+        secret = settings.get('stash-device-secret', '') if isinstance(settings, dict) else ''
+        if not isinstance(secret,str): secret=''
+        verify_owner('http://127.0.0.1:9090', 'Stash')
+        return snapshot('Stash','http://127.0.0.1:9090',secret)
+    except (OSError,ValueError,plistlib.InvalidFileException):
+        return client_status('Stash', 'unknown', '未能确认 Stash 的本机 9090 控制端口或读取其认证偏好。')
 
-    stash=home/'Library/Group Containers/group.ws.stash.app/Library/Preferences/group.ws.stash.app.plist'
-    if any(expected_owner(name, 'Stash') for name in processes):
-        try:
-            settings = {}
-            if stash.is_file():
-                with stash.open('rb') as preferences:
-                    data = preferences.read(LIMIT + 1)
-                if len(data) > LIMIT:
-                    raise ValueError('large')
-                settings = plistlib.loads(data)
-            secret = settings.get('stash-device-secret', '') if isinstance(settings, dict) else ''
-            if not isinstance(secret,str): secret=''
-            verify_owner('http://127.0.0.1:9090', 'Stash')
-            clients.append(snapshot('Stash','http://127.0.0.1:9090',secret))
-        except (OSError,ValueError,plistlib.InvalidFileException):
-            clients.append(client_status('Stash', 'unknown', '未能确认 Stash 的本机 9090 控制端口或读取其认证偏好。'))
-    elif stash.is_file():
-        clients.append(config_only('Stash'))
+
+def collect_proxy_runtime(home=None, *, listener_owners=(), process_apps=None):
+    home = Path(home or Path.home())
+    if process_apps is None:
+        output = process_output(['/bin/ps', '-axo', 'comm='])
+        process_apps = {identify_client(path.strip()) for path in output.splitlines()}
+        process_list_read = bool(output.strip())
+    else:
+        process_list_read = True
+    active = CLIENT_NAMES.intersection(process_apps)
+    bindings = {}
+    for owner in listener_owners:
+        process = safe_process_name(owner.get('process'))
+        port, source = owner.get('port'), owner.get('source')
+        if not process or type(port) is not int or not 0 < port < 65536 or source not in ('system', 'manual'):
+            continue
+        client = owner.get('app')
+        if client not in CLIENT_NAMES:
+            client = identify_client(process) or process
+        bindings.setdefault(client, set()).add((port, source, process))
+
+    stash = home/'Library/Group Containers/group.ws.stash.app/Library/Preferences/group.ws.stash.app.plist'
     clash = home/'Library/Application Support/io.github.clash-verge-rev.clash-verge-rev'
-    paths = [clash / name for name in ('config.yaml', 'clash-verge.yaml')]
-    if any(expected_owner(name, 'Clash Verge Rev') for name in processes):
-        clients.append(clash_snapshot(paths, home))
-    elif any(path.is_file() for path in paths):
-        clients.append(config_only('Clash Verge Rev'))
-    if any('shadowrocket' in Path(name).name.lower() for name in processes):
-        clients.append(client_status('Shadowrocket', 'unsupported', '尚未适配此软件的本机控制接口。'))
+    clash_files = [clash / name for name in ('config.yaml', 'clash-verge.yaml')]
+    # 只有这两个适配器可以尝试读取本机控制接口；端口反查只提供显示信息。
+    adapters = {'Stash': ([stash], lambda: stash_snapshot(stash)),
+                'Clash Verge Rev': (clash_files, lambda: clash_snapshot(clash_files, home))}
+    clients = []
+    for app in [*adapters, *sorted((active | bindings.keys()) - adapters.keys())]:
+        listeners = sorted(bindings.get(app, ()))
+        if app in adapters and app in active:
+            client = adapters[app][1]()
+        elif listeners or app in active:
+            status = 'unknown' if app in adapters else 'unsupported'
+            reason = '本轮未验证控制接口。' if app in adapters else '尚未适配该软件的本机控制接口。'
+            client = client_status(app, status, reason)
+            client['source'] = '本机监听端口' if listeners else '本机进程列表'
+        elif any(path.is_file() for path in adapters[app][0]):
+            status = 'not_running' if process_list_read else 'unknown'
+            reason = ('未运行（仅发现本机配置）' if process_list_read else
+                      '发现本机配置，当前无法读取进程列表，无法确认运行状态。')
+            client = client_status(app, status, reason, running=False)
+        else:
+            continue
+        if listeners:
+            client['listener_ports'] = sorted({port for port, _, _ in listeners})
+            client['listener_processes'] = sorted({process for _, _, process in listeners})
+            descriptions = [f"{process} 正在监听{'系统代理' if source == 'system' else '手动对照代理'}端口 {port}"
+                            for port, source, process in listeners]
+            client['reason'] = '；'.join(descriptions) + '。' + client.get('reason', '')
+        clients.append(client)
     return {'captured_at':datetime.now().astimezone().isoformat(timespec='seconds'),'clients':clients,'limitations':['策略组的当前选择不等于所有网站实际使用的出口；请结合对应连接的代理链。','连接快照只覆盖读取时接口返回的连接，已结束的短连接可能未出现；空列表不能证明没有命中规则。','仅读取模式、策略组选择和连接摘要；不读取节点服务器配置、订阅、请求头或请求体。']}

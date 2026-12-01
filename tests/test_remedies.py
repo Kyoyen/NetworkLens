@@ -117,14 +117,14 @@ class RemediesTest(unittest.TestCase):
                 data['facts'] = [{'id': 'proxy_test', 'value': fact}]
                 self.assertIn('stale_system_proxy', self.hits(data))
 
-    def test_reachable_proxy_suppresses_dhcp_unless_route_is_missing(self):
+    def test_reachable_proxy_suppresses_dhcp_even_without_ipv4_route(self):
         data = sample(probe(28), probe(0, route=PROXY, http=200))
         hits = self.hits(data)
         self.assertIn('direct_path_failure', hits)
         self.assertNotIn('renew_network', hits)
         data['fingerprint']['IPv4 默认路由'] = {}
         data['evidence'] = [dict(id='route4', status='unknown', error='route: not in table')]
-        self.assertIn('renew_network', self.hits(data))
+        self.assertNotIn('renew_network', self.hits(data))
 
     def test_system_proxy_requires_complete_local_evidence(self):
         fields = dict(HTTPEnable='1', HTTPProxy='127.0.0.1', HTTPPort='7890')
@@ -138,7 +138,9 @@ class RemediesTest(unittest.TestCase):
     def test_tunnel_without_visible_proxy(self):
         for iface in ('utun0', 'tun5', 'tap2'):
             fp = {'IPv4 默认路由': {'interface': iface}, '可见代理进程': []}
-            self.assertTrue(self.hits(sample(fp=fp))['tunnel_route']['commands'])
+            hits = self.hits(sample(probe(28), probe(7, 'https://two.example/'), fp=fp))
+            self.assertTrue(hits['tunnel_route']['commands'])
+            self.assertNotIn('renew_network', hits)
 
     def test_tunnel_requires_both_observations(self):
         for fp in [{'IPv4 默认路由': {'interface': 'utun1'}},
@@ -186,11 +188,82 @@ class RemediesTest(unittest.TestCase):
             self.assertNotIn('direct_path_failure', self.hits(data))
 
     def test_tls_and_certificate(self):
-        for code in (35, 60):
-            self.assertTrue(self.hits(sample(probe(code)))['check_clock']['commands'][0]['needs_admin'])
+        self.assertTrue(self.hits(sample(probe(60)))['check_clock']['commands'][0]['needs_admin'])
+        self.assertNotIn('check_clock', self.hits(sample(probe(35))))
 
     def test_clock_not_suggested_for_other_failure(self):
         self.assertNotIn('check_clock', self.hits(sample(probe(28))))
+
+    def test_working_system_proxy_only_has_conditional_app_advice(self):
+        fp = {'系统代理': dict(HTTPSEnable='1', HTTPSProxy='127.0.0.1', HTTPSPort='7897'),
+              'TCP 监听地址': [], '本进程代理变量': {'https_proxy': 'http://127.0.0.1:7897'},
+              'IPv4 默认路由': {'interface': 'utun3'}, '可见代理进程': []}
+        for curl in (6, 28, 35, 60):
+            with self.subTest(curl=curl):
+                replied = dict(probe(0, route=PROXY, http=200), proxy_source='system',
+                               proxy_address='http://127.0.0.1:7897', system_proxy_for_target=True)
+                data = sample(probe(curl), replied, probe(0, 'https://two.example/', http=200), fp=fp)
+                found = self.hits(data)
+                self.assertEqual(set(found), {'direct_path_failure'})
+                self.assertIn('使用系统代理', str(found['direct_path_failure']['gui_steps']))
+                self.assertIn('若 App', found['direct_path_failure']['title'])
+                self.assertFalse(found['direct_path_failure']['commands'])
+
+    def test_application_restrictions_do_not_validate_switching_to_proxy_or_dhcp(self):
+        for http, code in ((401, 0), (403, 0), (407, 0), (429, 0), (503, 0), (200, 28)):
+            with self.subTest(http=http, code=code):
+                found = self.hits(sample(probe(28), probe(28, 'https://two.example/'),
+                                         probe(code, route=PROXY, http=http)))
+                self.assertNotIn('direct_path_failure', found)
+                self.assertNotIn('renew_network', found)
+        # TLS 校验走到了证书阶段，本机缺少租约无法解释这个结果。
+        self.assertNotIn('renew_network', self.hits(sample(probe(28), probe(28, 'https://two.example/'),
+                                                           probe(60, route=PROXY))))
+
+    def test_site_and_tunnel_evidence_do_not_infer_machine_outage(self):
+        fp = {'IPv4 默认路由': {'interface': 'utun3'}, '可见代理进程': []}
+        for data in [sample(fp=fp), sample(probe(0, http=200), fp=fp),
+                     sample(probe(28), probe(7, 'https://one.example/path'), fp=fp)]:
+            self.assertNotIn('tunnel_route', self.hits(data))
+            self.assertNotIn('renew_network', self.hits(data))
+
+    def test_command_for_manual_proxy_uses_actual_scheme_host_and_port(self):
+        for target, address, expected in [
+            ('https://one.example/', 'socks5h://[::1]:1080', 'export https_proxy="socks5h://[::1]:1080"'),
+            ('http://one.example/', 'http://127.0.0.2:7897', 'export http_proxy="http://127.0.0.2:7897"'),
+            ('https://one.example/', '', None),
+            ('https://one.example/', 'http://user:pass@localhost:7897', None),
+            ('https://one.example/', 'socks5h://[::1%unexpected]:1080', None),
+        ]:
+            with self.subTest(target=target, address=address):
+                explicit = dict(probe(0, target, PROXY, 200), proxy_source='manual', proxy_address=address)
+                item = self.hits(sample(probe(28, target), explicit))['direct_path_failure']
+                self.assertEqual([c['cmd'] for c in item['commands']], [expected] if expected else [])
+                self.assertNotIn('<端口>', str(item))
+
+    def test_local_clock_and_dns_changes_require_local_evidence(self):
+        other = probe(0, 'https://two.example/', http=200)
+        # 在代理端解析失败不能据此调整 Mac 的 DNS。
+        self.assertNotIn('dns_failure', self.hits(sample(probe(6, route=PROXY), other)))
+        for code, remedy in ((6, 'dns_failure'), (60, 'check_clock')):
+            via_manual = dict(probe(0, route=PROXY, http=200), proxy_source='manual')
+            self.assertNotIn(remedy, self.hits(sample(probe(code), via_manual, other)))
+            self.assertIn(remedy, self.hits(sample(probe(code), other)))
+
+    def test_failing_manual_comparison_does_not_prompt_system_proxy_changes(self):
+        failed = dict(probe(7, route=PROXY), proxy_source='manual', proxy_differs_from_system=True)
+        advice = self.hits(sample(probe(0, http=200), failed))['proxy_path_failure']
+        self.assertIn('恢复自动跟随', str(advice['gui_steps']))
+        self.assertNotIn('关闭系统代理', str(advice))
+
+    def test_clear_only_variables_pointing_to_unresponsive_ports(self):
+        fp = {'TCP 监听地址': [], '本进程代理变量': {'http_proxy': 'http://127.0.0.1:7897',
+                                                'HTTPS_PROXY': 'http://127.0.0.1:7890'}}
+        replied = dict(probe(0, route=PROXY, http=407), proxy_address='http://127.0.0.1:7897')
+        item = self.hits(sample(replied, fp=fp))['stale_proxy_env']
+        self.assertEqual(item['commands'][0]['cmd'], 'unset HTTPS_PROXY')
+        del replied['proxy_address']
+        self.assertNotIn('stale_proxy_env', self.hits(sample(replied, fp=fp)))
 
     def test_stale_proxy_variables(self):
         for value in ['http://localhost:7890', 'socks5h://[::1]:7890', '127.0.0.1:7890']:

@@ -23,6 +23,12 @@ DEFAULT_OPTIONS = {
     "extra_proxy": "", "interval": 30, "duration": 600, "include_logs": False,
 }
 LEVEL_NAMES = {"ok": "完成", "warn": "需留意", "error": "异常", "unknown": "未确定"}
+PROXY_MODES = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
+
+
+def listener_label(client):
+    ports = client.get("listener_ports") or []
+    return "监听端口 " + "、".join(map(str, ports)) if ports else ""
 
 
 def tui_text(value: Any) -> str:
@@ -213,7 +219,8 @@ class TerminalUI:
         issues = assessment.get("issues") or []
         if self.page == 1:
             clients = (sample.get("proxy_runtime") or {}).get("clients") or []
-            known = [client for client in clients if client.get("mode") and client.get("running") is not False]
+            known = [client for client in clients if client.get("running") is True or
+                     (client.get("mode") and client.get("running") is not False)]
             manual = state.get("manual_proxy") or {}
             if manual:
                 add("代理（手动补充）：" + " · ".join(manual[key] for key in ("software", "mode", "node", "rule") if manual.get(key)))
@@ -234,21 +241,32 @@ class TerminalUI:
                 if assessment.get("snapshot_note"):
                     add(assessment["snapshot_note"] + " 按 6 查看观察结论。")
                 if known:
-                    names = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
-                    short("代理：" + "；".join(f"{c.get('app', '')} · {names.get(c['mode'], c['mode'])} · {len(c.get('groups') or [])} 组选择" for c in known) + " · 按 8 核对实际命中")
+                    client = next((c for c in known if c.get("listener_ports")), known[0])
+                    evidence = listener_label(client) or PROXY_MODES.get(client.get("mode"), "已检测到进程")
+                    others = f" · 另有 {len(known) - 1} 项" if len(known) > 1 else ""
+                    add(f"本机代理软件：{client.get('app', '')} · {evidence}{others} · 按 8 查看详情")
                 add(f"最近检查 {clock(sample.get('timestamp'))} · 5 排查详情 · 2 配置与原始信息")
                 add("8 代理模式与实际命中 · 7 搜索与求助 · E 预览导出")
                 add()
-                for probe in sample.get("probes", []):
+                probes = sample.get("probes", [])
+                system_targets = {p.get("target") for p in probes if p.get("route") == "explicit_proxy"
+                                  and p.get("system_proxy_for_target") is True}
+                for probe in probes:
                     try:
                         host = urlsplit(probe.get("target", "")).hostname or probe.get("target", "")
                     except ValueError:
                         host = probe.get("target", "")
-                    route = "本机代理" if probe.get("route") == "explicit_proxy" else "未指定代理"
+                    if probe.get("route") == "explicit_proxy":
+                        route = ("系统代理" if probe.get("system_proxy_for_target") is True else
+                                 "手动对照代理" if probe.get("proxy_source") == "manual" else "本机代理")
+                    else:
+                        route = "未指定代理（对照）" if probe.get("target") in system_targets else "未指定代理"
                     latency = probe.get("latency_ms")
                     timing = f" · {latency:.0f} ms" if isinstance(latency, (int, float)) else ""
                     code = f"HTTP {probe['http_code']}" if probe.get("http_code") else "无 HTTP 响应"
-                    short(f"{host} · {route} · {LEVEL_NAMES.get(probe.get('status'), '未确定')} · {code}{timing}", probe.get("status", ""))
+                    curl = probe.get("returncode")
+                    error_code = f" · curl {curl}" if isinstance(curl, int) and curl else ""
+                    add(f"{host} · {route} · {LEVEL_NAMES.get(probe.get('status'), '未确定')} · {code}{error_code}{timing}", probe.get("status", ""))
                 if issues:
                     add()
                     add("现在可以做", bold=True)
@@ -374,7 +392,7 @@ class TerminalUI:
                 if session.get("scope_explanation"):
                     add("影响面：" + session["scope_explanation"])
                 if session.get("targets"):
-                    add("网址 × 路径 · 成功率 · 最长连续失败 · p50/p95（毫秒）", bold=True)
+                    add("网址 × 路径 · 网络可达率 · 最长连续失败 · p50/p95（毫秒）", bold=True)
                 for key, stats in (session.get("targets") or {}).items():
                     target, _, method = key.rpartition("|")
                     method = {"explicit_proxy": "本机代理", "no_explicit_proxy": "未指定代理"}.get(method, "路径未记录")
@@ -422,26 +440,32 @@ class TerminalUI:
                         add(self.share_preview[field], raw=True)
         elif self.page == 8:
             runtime = sample.get("proxy_runtime") or {}
-            clients = runtime.get("clients") or []
+            clients = sorted(runtime.get("clients") or [], key=lambda c: not c.get("listener_ports"))
             add("代理状态 · G 当前选择 · V 实际连接", bold=True)
             add("本机访问记录可能包含私密域名、规则和节点名称。请勿直接外发，分享请按 7 或 E。", "warn")
             add("捕获时间：" + str(runtime.get("captured_at") or sample.get("timestamp") or "尚未采集"))
             add("当前选择是配置快照；实际命中来自对应连接返回的规则和代理链。")
             if not clients:
                 add("未取得代理运行记录。请按 C 检查；旧记录可能没有这项数据。")
-            modes = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
-            statuses = {"ok": "已读取", "partial": "部分读取", "unknown": "未取得", "unsupported": "尚未适配", "not_running": "未运行"}
+            statuses = {"ok": "已读取", "partial": "部分读取", "unknown": "接口未取得", "unsupported": "控制接口未适配",
+                        "detected": "已检测到进程", "not_running": "未运行"}
             for client in clients:
                 add()
-                add(f"{client.get('app', '代理软件')} · {statuses.get(client.get('status'), client.get('status') or '未取得')} · {modes.get(client.get('mode'), client.get('mode') or '模式未取得')}", bold=True)
+                mode = client.get("mode")
+                add(" · ".join(filter(None, (client.get("app", "代理软件"), listener_label(client),
+                                              statuses.get(client.get("status"), "未取得"), PROXY_MODES.get(mode, mode)))), bold=True)
+                only_process = client.get("status") in ("unsupported", "detected")
                 if client.get("source") and self.proxy_view == "groups":
                     add("来源：" + str(client["source"]))
-                if client.get("status") != "ok" and self.proxy_view == "groups":
+                if client.get("listener_ports") or (client.get("status") != "ok" and (self.proxy_view == "groups" or only_process)):
                     add(client.get("reason", ""))
+                if client.get("status") != "ok" and (self.proxy_view == "groups" or only_process):
                     for error in client.get("errors") or []:
                         add(f"{error.get('part', '')}：{error.get('reason', '')}")
                     for instruction in client.get("manual_steps") or []:
                         add("手动查看：" + str(instruction))
+                if only_process or client.get("status") == "not_running":
+                    continue
                 if self.proxy_view == "groups":
                     groups = client.get("groups") or []
                     add(f"策略组当前选择 · {len(groups)} 组 · 按 V 查看实际连接")
@@ -454,7 +478,9 @@ class TerminalUI:
             if self.proxy_view == "connections":
                 records = [(client, conn) for client in clients for conn in client.get("connections") or []]
                 add()
-                if not records:
+                if not records and clients and all(c.get("status") in ("unsupported", "detected", "not_running") for c in clients):
+                    add("本轮没有可读取的连接接口。请在运行的软件内核对连接日志。")
+                elif not records:
                     add("本次快照没有实际连接记录；已结束的短连接可能未返回，不能由此确认没有访问或规则命中。")
                 else:
                     self.connection_index = min(max(0, self.connection_index), len(records) - 1)

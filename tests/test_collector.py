@@ -55,7 +55,7 @@ class CollectorTests(unittest.TestCase):
             with self.subTest(port=port):
                 def fake_command(args, *, stdout, **kwargs):
                     if args == ['/usr/sbin/scutil', '--proxy'] and port is not None:
-                        stdout.write(f'HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : {port}\n'.encode())
+                        stdout.write(f'HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : {port}\n'.encode())
                     elif args == ['/usr/sbin/netstat', '-anv', '-p', 'tcp']:
                         stdout.write(b'tcp4 0 0 127.0.0.1.7890 *.* LISTEN\n')
                     elif args[0] == '/usr/bin/curl':
@@ -177,7 +177,7 @@ class CollectorTests(unittest.TestCase):
             with self.subTest(system_enabled=system_enabled, extra=extra):
                 def fake_command(args, *, stdout, **kwargs):
                     if args[-1] == '--proxy' and system_enabled:
-                        stdout.write(b'HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 7897\n')
+                        stdout.write(b'HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7897\n')
                     elif args[0] == '/usr/bin/curl':
                         stdout.write(b'200\t0.1')
                     return subprocess.CompletedProcess(args, 0)

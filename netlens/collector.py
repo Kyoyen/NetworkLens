@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import ipaddress
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
@@ -171,10 +172,24 @@ def run_command(item, timeout=5, env=None):
 
 def parse_proxy(text):
     fields = {}
+    groups = []
     for line in text.splitlines():
-        m = re.match(r'\s*(\w+)\s*:\s*(.*?)\s*$', line)
-        if m:
-            fields[m[1]] = m[2]
+        line = line.strip()
+        if line == '}':
+            if groups:
+                groups.pop()
+            continue
+        key, sep, value = line.partition(' : ')
+        if line.endswith('{'):
+            groups.append(key if sep else '')
+            if groups == ['', 'ExceptionsList']:
+                fields['ExceptionsList'] = []
+        elif groups == ['', 'ExceptionsList'] and sep:
+            fields['ExceptionsList'].append(value)
+        elif groups in ([], ['']):
+            m = re.fullmatch(r'(\w+)\s*:\s*(.*?)', line)
+            if m:
+                fields[m[1]] = m[2]
     return fields
 
 
@@ -203,21 +218,64 @@ def parse_vpn_services(text):
     return services
 
 
+def _configured_proxy(fields, prefix):
+    host = fields.get(prefix + 'Proxy')
+    if not isinstance(host, str) or fields.get(prefix + 'User') or str(fields.get(prefix + 'RequiresPassword')) == '1':
+        return ''
+    host = '[' + host + ']' if ':' in host and not host.startswith('[') else host
+    protocol = 'socks5h' if prefix == 'SOCKS' else 'http'
+    try:
+        return validate_proxy(f"{protocol}://{host}:{fields.get(prefix + 'Port', '')}")
+    except ValueError:
+        return ''
+
+
 def proxy_from_system(fields):
     candidates, omitted = [], []
-    for prefix, protocol in [('HTTPS', 'http'), ('HTTP', 'http'), ('SOCKS', 'socks5h')]:
-        if fields.get(prefix + 'Enable') != '1':
+    for prefix in ('HTTPS', 'HTTP', 'SOCKS'):
+        if str(fields.get(prefix + 'Enable')) != '1':
             continue
-        host, port = fields.get(prefix + 'Proxy', ''), fields.get(prefix + 'Port', '')
-        host = '[' + host + ']' if ':' in host and not host.startswith('[') else host
-        value = f'{protocol}://{host}:{port}'
-        try:
-            validated = validate_proxy(value)
-            if validated not in candidates:
-                candidates.append(validated)
-        except ValueError:
+        address = _configured_proxy(fields, prefix)
+        if not address:
             omitted.append(prefix)
+        elif address not in candidates:
+            candidates.append(address)
     return candidates, omitted
+
+
+def system_proxy_for_target(fields, target):
+    """只认适用于该网址的静态本机设置。PAC、绕过列表和未支持的配置不作为已验证的系统代理。"""
+    if not isinstance(fields, dict) or not isinstance(target, str):
+        return ''
+    try:
+        url = urlsplit(target)
+        host = (url.hostname or '').lower().rstrip('.')
+    except ValueError:
+        return ''
+    if not host or url.scheme not in ('http', 'https'):
+        return ''
+    if any(str(fields.get(key)) == '1' for key in ('ProxyAutoConfigEnable', 'ProxyAutoDiscoveryEnable')):
+        return ''
+    if str(fields.get('ExcludeSimpleHostnames')) == '1' and '.' not in host and ':' not in host:
+        return ''
+    exceptions = fields.get('ExceptionsList', [])
+    if not isinstance(exceptions, list):
+        return ''
+    for rule in exceptions:
+        if not isinstance(rule, str):
+            return ''
+        if '/' in rule:
+            try:
+                if ipaddress.ip_address(host) in ipaddress.ip_network(rule, strict=False):
+                    return ''
+            except ValueError:
+                continue
+        elif fnmatchcase(host, rule.lower().rstrip('.')) or (rule.startswith('.') and host.endswith(rule.lower())):
+            return ''
+    for prefix in (url.scheme.upper(), 'SOCKS'):
+        if str(fields.get(prefix + 'Enable')) == '1':
+            return _configured_proxy(fields, prefix)
+    return ''
 
 
 def detect_local_proxies():
@@ -290,6 +348,35 @@ def probe(target, proxy='', route='no_explicit_proxy'):
     return {'target': target, 'route': route, 'label': label, 'status': status, 'http_code': http_code, 'latency_ms': latency, 'detail': detail, 'returncode': ev['returncode'], 'transfer_complete': ev['returncode'] == 0, 'limits': {'connect_seconds': 3, 'total_seconds': 6, 'max_bytes': 1048576, 'follow_redirects': False}, **timings}, ev
 
 
+PROBE_FINDING_TITLES = ('指定本机代理后收到 HTTP 响应，未指定代理时失败', '部分网站测试失败，未收到 HTTP 响应', '部分网站返回 HTTP 错误状态码')
+
+
+def probe_findings(sample):
+    from .diagnosis import comparison_only, trusted_system_probe
+
+    probes = sample.get('probes') or []
+    primary = [p for p in probes if not comparison_only(sample, p)]
+    findings = []
+
+    def finding(title, level, evidence, explanation, next_step, search):
+        findings.append(dict(title=title, level=level, evidence=evidence, explanation=explanation,
+                             next_step=next_step, search=search))
+
+    for target in dict.fromkeys(p.get('target') for p in probes):
+        group = [p for p in probes if p.get('target', '') == target]
+        direct = next((p for p in group if p.get('route') == 'no_explicit_proxy'), None)
+        proxy = next((p for p in group if p.get('route') == 'explicit_proxy'), None)
+        if direct and proxy and not direct.get('http_code') and proxy.get('http_code'):
+            finding(PROBE_FINDING_TITLES[0], 'info' if trusted_system_probe(sample, proxy) else 'warn', target, '若 App 仍有故障，可核对它是否使用了已测试的代理。「未指定代理」仍可能经过 VPN/TUN。', '在发生故障的应用中检查代理支持和日志。', '应用不走系统代理 curl proxy 成功 应用超时')
+    failed = [p for p in primary if p.get('status') == 'error']
+    restricted = [p for p in primary if (p.get('http_code') or 0) >= 400]
+    if failed:
+        finding(PROBE_FINDING_TITLES[1], 'error', '；'.join(p.get('target', '') + ' / ' + p.get('label', p.get('route', '')) + '：' + p.get('detail', '')[:140] for p in failed), 'DNS、TCP、TLS、代理握手或超时都可能导致此结果。单个目标失败不能证明整台电脑断网。', '在浏览器打开本项列出的网址，再打开另一个常用网站。若只有一个打不开，核对该网址和代理规则；若都打不开，查看 Mac 的 Wi-Fi 或有线网络是否已连接。', 'macOS curl DNS TCP TLS timeout 排查')
+    if restricted:
+        finding(PROBE_FINDING_TITLES[2], 'warn', '；'.join(p.get('target', '') + ' HTTP ' + str(p['http_code']) for p in restricted), 'HTTP 401/403 可能涉及登录、访问策略或挑战；429 表示频率限制；5xx 可能是服务端或中间代理错误。它们都说明本次拿到了 HTTP 响应。', '结合目标页面和应用错误判断，避免只因状态码就更改 DNS 或关闭 TLS 校验。', 'HTTP 401 403 429 5xx 网络可达 应用失败')
+    return findings
+
+
 def collect(targets=None, extra_proxy='', include_logs=False):
     targets, extra_proxy = validate_targets(targets), validate_proxy(extra_proxy)
     started = time.monotonic()
@@ -329,23 +416,25 @@ def collect(targets=None, extra_proxy='', include_logs=False):
     tunnel_interfaces = re.findall(r'^(utun\d+|tun\d+|tap\d+):', by_id['interfaces']['output'], re.M)
     main_interface = route4.get('interface', '')
     proxy_candidates, omitted = proxy_from_system(fields)
-    # At most one explicit proxy keeps a sweep bounded and the comparison readable.
-    explicit_proxy = extra_proxy or (proxy_candidates[0] if proxy_candidates else '')
+    # 每个网址最多比较一个代理。HTTP 和 HTTPS 可以配置不同端口。
+    system_routes = {target: system_proxy_for_target(fields, target) if by_id['proxy']['status'] == 'ok' else ''
+                     for target in targets}
     manual_differs = bool(extra_proxy and proxy_candidates and extra_proxy not in proxy_candidates)
     jobs = [(target, '', 'no_explicit_proxy') for target in targets]
-    if explicit_proxy:
-        jobs += [(target, explicit_proxy, 'explicit_proxy') for target in targets]
+    jobs += [(target, extra_proxy or address, 'explicit_proxy') for target, address in system_routes.items()
+             if extra_proxy or address]
     with ThreadPoolExecutor(max_workers=6) as pool:
         results = list(pool.map(lambda args: probe(*args), jobs))
     probes = [r[0] for r in results]
-    for result in probes:
+    for result, (target, address, _) in zip(probes, jobs):
         is_proxy = result.get('route') == 'explicit_proxy'
         result['proxy_source'] = ('manual' if extra_proxy else 'system') if is_proxy else 'none'
-        result['proxy_address'] = explicit_proxy if is_proxy else ''
+        result['proxy_address'] = address
         if is_proxy:
+            result['system_proxy_for_target'] = address == system_routes[target]
             if manual_differs:
                 result['proxy_differs_from_system'] = True
-            result['label'] = '通过本机代理（' + ('手动填写' if extra_proxy else '系统设置') + '）' + explicit_proxy
+            result['label'] = '通过本机代理（' + ('手动填写' if extra_proxy else '系统设置') + '）' + address
     evidence.extend(r[1] for r in results)
     facts = []
     def fact(key, label, value, level, explanation):
@@ -373,7 +462,8 @@ def collect(targets=None, extra_proxy='', include_logs=False):
     system_listeners = by_id['netstat_listeners']
     listeners.update(system_listeners['output'].splitlines())
     fact('listeners', 'TCP 监听端口', f'{len(listeners)} 个地址 / 端口', system_listeners['status'], '合并系统套接字表与当前用户可见的监听地址，同一地址和端口只计一次。监听服务可能属于代理或其他程序，请在代理软件中核对端口。')
-    fact('proxy_test', '指定本机代理测试', explicit_proxy or '未指定本机代理', 'ok' if explicit_proxy else 'info', '若系统设置中有受支持的本机代理，工具会通过它再次访问相同网址。也可在「检查设置」填入代理软件显示的本机地址。远程代理、需要账号密码的代理及 PAC 自动规则不会自动测试。')
+    tested_addresses = list(dict.fromkeys(address for _, address, _ in jobs if address))
+    fact('proxy_test', '指定本机代理测试', '、'.join(tested_addresses) or '未指定本机代理', 'ok' if tested_addresses else 'info', '默认按网址协议和绕过设置选择本机静态代理。手动填写的对照地址用于所有目标。远程代理、需要账号密码的代理及 PAC 自动规则不会自动测试。')
     interface_states, current_interface = {}, ''
     for line in by_id['interfaces']['output'].splitlines():
         match = re.match(r'^([A-Za-z0-9]+):', line)
@@ -396,22 +486,13 @@ def collect(targets=None, extra_proxy='', include_logs=False):
         finding('已启用自动代理（PAC），尚未测试具体规则', 'unknown', '系统启用了 PAC 或自动发现。', 'PAC 是自动选择代理的规则，同一个规则文件可以为不同网站选择不同代理。本工具读取了启用状态，未下载或运行规则文件。', '在系统网络设置或代理应用中查看自动代理来源；分享前检查 URL 中是否含私人参数。', 'macOS PAC 自动代理 不同网站 代理规则')
     if omitted:
         finding('部分系统代理未进行主动测试', 'unknown', '、'.join(omitted), '这些代理不是受支持的本机无凭据端口。系统配置已记录，主动测试已跳过。', '先确认代理服务器地址、协议和认证要求，不要把密码写入求助报告。', 'macOS 系统代理 HTTP SOCKS 认证 排查')
-    for target in targets:
-        group = [p for p in probes if p['target'] == target]
-        if len(group) == 2 and group[0]['http_code'] == 0 and group[1]['http_code'] > 0:
-            finding('指定本机代理后收到 HTTP 响应，未指定代理时失败', 'warn', target, '同一网址在指定代理后可以连接。请检查出问题的 App 是否也使用该代理。标为「未指定代理」的测试仍可能经过系统 VPN/TUN。', '在发生故障的应用中检查代理支持和日志；本轮对照不能证明该应用自身已经恢复。', '应用不走系统代理 curl proxy 成功 应用超时')
-    failed = [p for p in probes if p['status'] == 'error']
-    restricted = [p for p in probes if p['http_code'] >= 400]
-    if failed:
-        finding('部分网站测试失败，未收到 HTTP 响应', 'error', '；'.join(p['target'] + ' / ' + p['label'] + '：' + p['detail'][:140] for p in failed), 'DNS、TCP、TLS、代理握手或超时都可能导致此结果。单个目标失败不能证明整台电脑断网。', '在浏览器打开本项列出的网址，再打开另一个常用网站。若只有一个打不开，核对该网址和代理规则；若都打不开，查看 Mac 的 Wi-Fi 或有线网络是否已连接。', 'macOS curl DNS TCP TLS timeout 排查')
-    if restricted:
-        finding('部分网站返回 HTTP 错误状态码', 'warn', '；'.join(p['target'] + ' HTTP ' + str(p['http_code']) for p in restricted), 'HTTP 401/403 可能涉及登录、访问策略或挑战；429 表示频率限制；5xx 可能是服务端或中间代理错误。它们都说明本次拿到了 HTTP 响应。', '结合目标页面和应用错误判断，避免只因状态码就更改 DNS 或关闭 TLS 校验。', 'HTTP 401 403 429 5xx 网络可达 应用失败')
     unknown_evidence = [e for e in evidence if e['status'] != 'ok' and e['id'] not in ('route6',) and not e['id'].startswith('probe_')]
     if unknown_evidence:
         finding('有本地信息未能完整读取', 'unknown', '、'.join(e['label'] for e in unknown_evidence), '权限、命令超时或系统版本差异可能限制采集。未读到的内容保留为未知，不补猜测结果。', '打开原始检查信息，找到上方列出的项目并查看错误原文。图形界面点击「原始信息」；终端界面按 2。', 'macOS 网络诊断 permission denied scutil lsof')
     sample = {'timestamp': timestamp, 'duration_ms': round((time.monotonic() - started) * 1000), 'facts': facts, 'probes': probes, 'findings': findings, 'evidence': evidence,
             'fingerprint': {'系统代理': fields, 'IPv4 默认路由': route4, 'IPv6 默认路由': route6, 'DNS 解析器': dns_servers, '目标系统解析': lookup_results, '系统 VPN 服务': vpn_services, '隧道接口': tunnel_interfaces, '接口连接状态': interface_states, '可见代理进程': sorted(set(process_names)), 'TCP 监听地址': sorted(listeners), '本进程代理变量': env_values, '探测状态': {p['target'] + '|' + p['route']: str(p['http_code']) + ':' + p['status'] + ':' + str(p.get('returncode', '')) for p in probes}}}
 
+    findings.extend(probe_findings(sample))
     from .proxy_runtime import collect_proxy_runtime
     sample['proxy_runtime'] = collect_proxy_runtime()
     sample['fingerprint']['代理软件模式与策略组'] = [{'app': c['app'], 'status': c['status'], 'mode': c.get('mode', ''), 'groups': sorted(c.get('groups', []), key=lambda g: g['name'])} for c in sample['proxy_runtime']['clients']]

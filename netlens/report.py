@@ -9,6 +9,7 @@ import uuid
 from urllib.parse import unquote, urlsplit
 from datetime import datetime
 from pathlib import Path
+from .proxy_clients import CLIENT_NAMES, safe_process_name
 
 
 class Redactor:
@@ -241,7 +242,7 @@ def _timestamp(value):
 
 
 def _normalized_samples(data):
-    from .diagnosis import assess, _code
+    from .diagnosis import annotate_system_paths, assess, _code
     samples = []
     for original in data.get('samples', []):
         if not isinstance(original, dict):
@@ -259,6 +260,7 @@ def _normalized_samples(data):
             p['route'] = p.get('route') if p.get('route') in ('explicit_proxy', 'no_explicit_proxy') else 'unknown'
             probes.append(p)
         sample['probes'] = probes
+        annotate_system_paths(sample)
         sample['assessment'] = assess(sample)
         sample['summary'] = {key: sample['assessment'][key] for key in ('title', 'level')}
         sample['summary']['detail'] = sample['assessment']['explanation']
@@ -268,7 +270,7 @@ def _normalized_samples(data):
 
 def _search_text(samples):
     """Only controlled vocabulary and numeric response fields enter a search."""
-    from .diagnosis import _category
+    from .diagnosis import _category, comparison_only
     names = {'body_timeout': '网页下载超时', 'size_limit': '下载量限制 1 MiB',
         'redirect': '网页跳转', 'dns': 'DNS 解析失败', 'proxy_dns': '代理 DNS 解析失败',
         'tcp': 'TCP 连接失败', 'timeout': '请求超时', 'tls': 'TLS 握手失败',
@@ -288,6 +290,8 @@ def _search_text(samples):
             if types:
                 lines.append('macOS 代理 可见连接命中规则 ' + ' '.join(types))
         for probe in sample['probes']:
+            if comparison_only(sample, probe):
+                continue
             code = probe.get('returncode')
             category = _category(probe, code)
             words = ['macOS', names.get(category, '网络排查')]
@@ -320,9 +324,14 @@ def _share_runtime(runtime, redactor, include_connections, include_names=False):
     result = {'captured_at': _timestamp(runtime.get('captured_at')), 'clients': [],
               'limitations': redactor.clean(runtime.get('limitations', []))}
     for client in runtime.get('clients', []):
-        shared = {k: redactor.clean(client[k]) for k in ('app', 'running', 'status', 'source', 'reason', 'manual_steps', 'errors', 'connections_truncated') if k in client}
-        if client.get('app') in _PROXY_APPS:
-            shared['app'] = client['app']
+        shared = {k: redactor.clean(client[k]) for k in ('running', 'status', 'source', 'reason', 'manual_steps', 'errors', 'connections_truncated') if k in client}
+        app = safe_process_name(client.get('app'))
+        shared['app'] = app if app in CLIENT_NAMES else redactor.text(app or '未取得进程名')
+        if client.get('listener_ports'):
+            shared['listener_ports'] = sorted({port for port in client['listener_ports']
+                                               if type(port) is int and 0 < port <= 65535})
+            shared['listener_processes'] = sorted({redactor.text(name) for value in client.get('listener_processes', [])
+                                                   if (name := safe_process_name(value))})
         if _number(client.get('connection_count')) is not None:
             shared['connection_count'] = client['connection_count']
         mode = str(client.get('mode', '')).lower()
@@ -390,7 +399,7 @@ def _manual_description(manual):
 
 
 def _prepare_share(data, options=None):
-    from .diagnosis import assess_session
+    from .diagnosis import assess_session, comparison_only
     from .remedies import remedies
 
     options = validate_share_options(options)
@@ -414,7 +423,8 @@ def _prepare_share(data, options=None):
             except ValueError: pass
         for key in sample.get('fingerprint', {}).get('目标系统解析', {}):
             redactor.hosts.add(str(key))
-        for key, value in sample.get('fingerprint', {}).get('系统代理', {}).items():
+        proxy_fields = sample.get('fingerprint', {}).get('系统代理')
+        for key, value in (proxy_fields.items() if isinstance(proxy_fields, dict) else ()):
             if re.fullmatch(r'(?:HTTP|HTTPS|SOCKS|FTP|RTSP|Gopher)Proxy', key) and isinstance(value, str):
                 try: ipaddress.ip_address(value)
                 except ValueError: redactor.hosts.add(value)
@@ -457,11 +467,22 @@ def _prepare_share(data, options=None):
                 allowed.update({'detail', 'label'})
             p = {k: v for k, v in probe.items() if k in allowed}
             p['label'] = '通过本机代理' if probe['route'] == 'explicit_proxy' else '未额外指定代理'
+            if probe.get('system_proxy_for_target'):
+                p['system_proxy_for_target'] = True
+                p['label'] = '系统代理'
+            elif comparison_only(sample, probe):
+                p['label'] = '未指定代理（对照）'
+            elif probe.get('proxy_source') == 'manual':
+                p['label'] = '手动对照代理'
             if probe['route'] == 'explicit_proxy' and probe.get('proxy_differs_from_system') is True:
                 p['label'] = '手动对照代理（与当前系统代理不同）'
                 p['proxy_differs_from_system'] = True
             shared['probes'].append(p)
         shared['fingerprint'] = {k: v for k, v in sample.get('fingerprint', {}).items() if k in _FINGERPRINT_FIELDS}
+        fields = shared['fingerprint'].get('系统代理')
+        if isinstance(fields, dict):
+            # 绕过规则可包含仅在单位内使用的单标签主机名。已在本机判定路径，无需分享这些名称。
+            shared['fingerprint']['系统代理'] = {k: v for k, v in fields.items() if k != 'ExceptionsList' and not k.isdigit()}
         for service in shared['fingerprint'].get('系统 VPN 服务', []):
             if isinstance(service, dict) and isinstance(service.get('name'), str):
                 service['name'] = redactor.names.get(service['name'], service['name'])
@@ -470,7 +491,16 @@ def _prepare_share(data, options=None):
             allowed = {'id', 'label', 'status', 'returncode', 'duration_ms'}
             if options['include_raw']:
                 allowed.update({'command', 'output', 'error'})
-            shared['evidence'].append({k: v for k, v in item.items() if k in allowed})
+            entry = {k: v for k, v in item.items() if k in allowed}
+            if item.get('id') == 'processes' and 'output' in entry:
+                # 旧版 ps 证据含 PID 与可执行文件路径。分享时也只给经清理的进程短名。
+                names = set()
+                for line in str(entry['output']).splitlines():
+                    name = safe_process_name(re.sub(r'^\s*\d+\s+', '', line.strip()))
+                    if name:
+                        names.add(name)
+                entry['output'] = '\n'.join(sorted(names)) or '未记录可分享的进程短名'
+            shared['evidence'].append(entry)
             if any(item.get(k) for k in ('command', 'output', 'error')):
                 raw_count += 1
         shared['findings'] = []  # assessment replaces legacy prose derived from raw output.
@@ -667,7 +697,7 @@ def _chat_lines(lines, limit):
 
 
 def _chat_probes(samples, events, budget):
-    from .diagnosis import probe_outcome
+    from .diagnosis import comparison_only, probe_outcome
     header = '时间 | 网址 | 路径 | HTTP | curl | 耗时（毫秒）\n--- | --- | --- | --- | --- | ---'
     if not samples:
         return '未记录网址检查。'
@@ -678,15 +708,17 @@ def _chat_probes(samples, events, budget):
         probes = sample.get('probes', [])
         states = {}
         rows = []
+        failed = not probes
         for p in probes:
             route = {'explicit_proxy': '指定代理', 'no_explicit_proxy': '未指定代理'}.get(p.get('route'), '未知路径')
-            if p.get('proxy_differs_from_system'):
+            if p.get('label'):
                 route = p['label']
             category, reachable = probe_outcome(p, sample.get('evidence', []))
             states[(p.get('target'), route)] = (p.get('http_code'), category, reachable)
+            if not reachable and not comparison_only(sample, p):
+                failed = True
             rows.append(' | '.join(_chat_value(x) for x in (sample['timestamp'], p.get('target'), route,
                         p.get('http_code') or '未取得', p.get('returncode'), p.get('latency_ms'))))
-        failed = not probes or any(not s[-1] for s in states.values())
         key = (index in (0, len(samples)-1) or failed or sample['timestamp'] in changed_at or
                states != previous or (index and sample.get('fingerprint') != samples[index-1].get('fingerprint')))
         blocks.append((key, failed, states, '\n'.join(rows) or f"{sample['timestamp']} | 未取得 | — | — | — | —"))
@@ -757,6 +789,8 @@ def ai_chat_markdown(clean):
                      session.get('scope_explanation', '')]
     if len(samples) == 1:
         session_lines.insert(0, '仅 1 轮快照，无法判断偶发问题。')
+    if latest:
+        session_lines.insert(0, '最近一轮：' + latest['summary']['title'] + '。' + latest['summary'].get('detail', ''))
     for key, target in session.get('targets', {}).items():
         url, _, route = key.rpartition('|')
         route = '指定代理' if route == 'explicit_proxy' else '未指定代理'
@@ -781,6 +815,10 @@ def ai_chat_markdown(clean):
             value = value.get('interface')
         config.append(f"- {label}：{_chat_value(value, 150)}")
     for c in latest.get('proxy_runtime', {}).get('clients', []):
+        if c.get('status') == 'unsupported' or c.get('listener_ports'):
+            config.append(f"- {_chat_value(c.get('app'))}：{_chat_value(c.get('reason'), 230)}")
+            if c.get('status') == 'unsupported':
+                continue
         groups = '、'.join(_chat_value(g.get('name'), 64) + ' → ' + _chat_value(g.get('selected'), 64)
                          for g in c.get('groups', []))
         config.append(f"- {_chat_value(c.get('app'))}：{_PROXY_MODES.get(c.get('mode'), '模式未取得')}；"
