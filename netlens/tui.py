@@ -89,6 +89,10 @@ def clock(value: Any) -> str:
     return text[11:19] if "T" in text and len(text) >= 19 else text
 
 
+def copy_to_clipboard(content: str):
+    subprocess.run(["/usr/bin/pbcopy"], input=content, text=True, check=True, timeout=3)
+
+
 def readable(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "；".join(readable(item) for item in value)
@@ -97,31 +101,38 @@ def readable(value: Any) -> str:
     return str(value or "未提供")
 
 
-def share_sections(preview: dict[str, Any], include_preview: bool = False) -> list[tuple[str, str]]:
+def privacy_sections(preview: dict[str, Any]) -> list[tuple[str, str]]:
     privacy = preview.get("privacy") or {}
     scope = preview.get("scope")
     if isinstance(scope, dict):
         scope = f"{scope.get('started') or '起始时间未记录'} 至 {scope.get('ended') or '结束时间未记录'}，共 {scope.get('sample_count', 0)} 次检查。"
     sections = [
-        ("短搜索词 · S 复制", readable(preview.get("search_text"))),
-        ("问题描述 · P 复制", readable(preview.get("question_text"))),
-        ("交给其他 Agent · A 复制", readable(preview.get("agent_prompt"))),
         ("本次分享范围", readable(scope)),
         ("包含的信息", readable(privacy.get("included"))),
         ("已隐藏或排除", readable(privacy.get("removed"))),
     ]
     if privacy.get("warnings"):
         sections.append(("分享前需要核对", readable(privacy["warnings"])))
-    if include_preview and preview.get("preview_text"):
-        sections.append(("实际分享内容预览", readable(preview["preview_text"])))
     return sections
+
+
+SHARE_FLAGS = {
+    "d": ("include_domains", "保留域名"),
+    "t": ("include_proxy_details", "保留节点与规则详情"),
+    "o": ("include_notes", "包含备注"),
+    "x": ("include_raw", "包含原始输出"),
+    "k": ("include_connections", "包含代理连接明细"),
+}
+SHARE_PROFILES = {"private": "隐私导出（默认）", "personal": "完整导出 · 发给自己的 AI", "custom": "自定义"}
+COPY_FIELDS = {"f": ("ai_chat_text", "交给 AI 对话的全文"), "s": ("search_text", "短搜索词"),
+               "p": ("question_text", "问题描述"), "a": ("agent_prompt", "Agent 交接词")}
 
 
 HELP = [
     ("先做一次检查", "按 C 开始，通常需要几秒到二十秒。工具会读取这台 Mac 的网络设置，并访问检查设置中的网址。检查结果显示网页能否下载、失败在哪一步；登录、聊天、上传等功能请回到原来的应用中重试。检查不会修改网络设置，等待期间可以查看上次结果。"),
     ("观察一个时段", "按 M 开始，每 30 秒检查一次，默认持续 10 分钟。按 4 可调整频率和时长；观察期间按 M 停止。当前正在进行的检查可能要等到超时后才结束。"),
     ("记下你做过的操作", "按 N，输入例如‘11:20 切换到手机热点’。把真实操作与自动记录的变化放在同一时间线上，能帮助判断异常从哪里开始。"),
-    ("搜索与求助", "按 7 查看自动整理的短搜索词和问题描述。按 S 复制搜索词，在有网的设备上粘贴到搜索引擎；按 P 复制问题描述，补上故障 App、实际操作和报错。默认文本隐藏域名、路径和设备标识。复制仅在按键后发生，不会联网发送。"),
+    ("搜索与求助", "按 7 生成分享预览，V 切换隐私档，I 描述故障，改动后按 R 重新生成。按 F 核对并复制 AI 对话全文，或按 W 核对并保存 .md，Y 确认，Esc 取消。复制后在 Cherry Studio / ChatGPT 对话里粘贴发送，或把 .md 拖进对话框。按 S 复制短搜索词。"),
     ("带到另一台设备求助", "按 E 先查看分享预览、内容范围和隐私说明；确认后按 Y 保存 ZIP，Esc 取消。解压后先用浏览器打开 report.html 检查内容，再传输 ZIP。交给其他 Agent 时请它先读「交给Agent.md」。默认包不含原始命令输出和人工备注；本机第 2 页的原文不要直接外发。"),
     ("检查范围与缺失信息", "可采集本机接口、路由、DNS、系统代理、可见 VPN 状态和所选网址的请求结果，并记录变化。按 8 查看受支持代理软件返回的模式、策略组当前选择和连接命中摘要。完整规则、节点服务器配置、App 内部请求、账号登录状态和数据包内容未采集；控制接口读取失败时会说明原因和手动查看方法。"),
     ("代理选择与实际命中", "在概览按 G 手动补充代理信息。按 8 查看代理快照：G 显示捕获时的模式和策略组选择，V 显示实际连接记录；[ 和 ] 切换记录。某组当前选择了一个节点，并不能证明所有网站使用它；单条连接的规则和代理链才是该连接的命中依据。连接可能来自其他应用，已结束的短连接也可能不在快照中。页面含本机访问记录，请勿直接外发。"),
@@ -156,12 +167,14 @@ class TerminalUI:
         self.history_data: dict[str, Any] = {}
         self.history_meta: dict[str, Any] = {}
         self.issue_index = 0
+        self.remedy_index = 0
         self.help_query = ""
         self.share_preview: dict[str, Any] = {}
         self.proxy_view = "groups"
         self.connection_index = 0
         self.share_options: dict[str, Any] = {}
         self.share_dirty = False
+        self.share_profile = "private"
 
     def put(self, y: int, x: int, text: Any, attr: int = 0):
         h, w = self.screen.getmaxyx()
@@ -216,6 +229,8 @@ class TerminalUI:
                 summary = sample.get("summary") or {}
                 add(summary.get("title", "已完成采集"), summary.get("level", "unknown"), True)
                 add(summary.get("detail", ""))
+                if assessment.get("snapshot_note"):
+                    add(assessment["snapshot_note"] + " 按 6 查看观察结论。")
                 if known:
                     names = {"rule": "规则模式", "global": "全局模式", "direct": "直连模式", "script": "脚本模式"}
                     short("代理：" + "；".join(f"{c.get('app', '')} · {names.get(c['mode'], c['mode'])} · {len(c.get('groups') or [])} 组选择" for c in known) + " · 按 8 核对实际命中")
@@ -242,6 +257,24 @@ class TerminalUI:
                         add(f"另有 {len(issues) - 1} 项说明，按 5 逐项查看。")
                 else:
                     add("按 C 再次检查；问题偶发时按 M 持续观察。")
+                remedies = sample.get("remedies") or []
+                if remedies:
+                    self.remedy_index = min(self.remedy_index, len(remedies) - 1)
+                    remedy = remedies[self.remedy_index]
+                    add()
+                    add(f"可以自己尝试的修复 {self.remedy_index + 1}/{len(remedies)}", bold=True)
+                    add("[ 上一项 · ] 下一项" + (" · Y 复制本项命令" if remedy.get("commands") else ""))
+                    add(remedy["title"], bold=True)
+                    add("依据：" + remedy["evidence"])
+                    add(f"风险：{remedy['risk']}。{remedy.get('explanation', '')}")
+                    for number, step in enumerate(remedy["gui_steps"], 1):
+                        add(f"{number}. {step}")
+                    for command in remedy["commands"]:
+                        add("命令（需要管理员密码）" if command["needs_admin"] else "命令")
+                        add(command["cmd"], raw=True)
+                        add(command["note"])
+                    add("恢复方法：" + remedy["undo"])
+                    add("验证方法：" + remedy["verify"])
             events = state.get("events") or []
             if events:
                 add()
@@ -327,6 +360,32 @@ class TerminalUI:
                     add("搜索关键词：" + issue["search_terms"])
                 add("按 3 查看帮助，按 / 在帮助中查找。")
         elif self.page == 6:
+            session = state.get("session_assessment") or {}
+            count = session.get("sample_count", len(samples))
+            add("本次观察结论", bold=True)
+            if count < 3:
+                add(f"已观察 {count} 轮，至少 3 轮后给出结论。")
+            else:
+                add(session.get("title", "会话结论未取得"), session.get("level", "unknown"), True)
+                if session.get("explanation"):
+                    add(session["explanation"])
+                if session.get("scope_explanation"):
+                    add("影响面：" + session["scope_explanation"])
+                if session.get("targets"):
+                    add("网址 × 路径 · 成功率 · 最长连续失败 · p50/p95（毫秒）", bold=True)
+                for key, stats in (session.get("targets") or {}).items():
+                    target, _, method = key.rpartition("|")
+                    method = {"explicit_proxy": "本机代理", "no_explicit_proxy": "未指定代理"}.get(method, "路径未记录")
+                    latency = stats.get("latency") or {}
+                    times = "/".join(f"{latency[k]:g}" if latency.get(k) is not None else "—" for k in ("p50", "p95"))
+                    suffix = f" · {method} · {stats['success_rate']:.1%} · {stats['longest_fail_streak']} 轮 · {times}"
+                    room = max(1, columns - width(suffix))
+                    label = target if width(target) <= room else crop(target, room - 1) + "…"
+                    add(label + suffix)
+                for trigger in session.get("triggers") or []:
+                    short(f"疑似触发 {clock(trigger.get('timestamp'))} · " +
+                          ("；".join(trigger.get("changes") or []) or "未记录到对应配置变化"))
+            add()
             add("完整时间线 · 1 返回概览", bold=True)
             events = state.get("events") or []
             if not events:
@@ -337,25 +396,28 @@ class TerminalUI:
                 add(event.get("detail", ""))
         elif self.page == 7:
             add("搜索与求助", bold=True)
-            add("S 复制搜索词 · P 复制问题描述 · A 复制 Agent 交接词 · E 预览导出")
-            for key, option, label in (("D", "include_domains", "保留域名"), ("O", "include_notes", "包含备注"),
-                                       ("X", "include_raw", "包含原始输出"), ("K", "include_connections", "包含代理连接摘要")):
-                add(f"{key} {label}：{'开' if self.share_options.get(option) else '关'}")
+            add("F 复制交给 AI 对话的全文 · W 保存 .md · R 重新生成预览", bold=True)
+            add("复制后在 Cherry Studio / ChatGPT 对话里粘贴发送；或把保存的 .md 拖进对话框。")
+            add("V 切换隐私档：" + SHARE_PROFILES[self.share_profile], bold=True)
+            if self.share_options.get("include_domains") and self.share_options.get("include_proxy_details"):
+                add("域名和节点名会出现在文件里，只建议发给你自己配置的 AI 模型", "warn")
+            for key, (option, label) in SHARE_FLAGS.items():
+                add(f"{key.upper()} {label}：{'开' if self.share_options.get(option) else '关'}")
             add("I 补充故障现象：" + (self.share_options.get("context") or "未填写"))
-            add("上述选项可能增加可识别信息；修改后按 R 重新预览。节点代号与凭据保护仍保留。")
+            add("S 复制搜索词 · P 复制问题描述 · A 复制交接词 · E 保存完整 ZIP")
+            add("ZIP 供能解压的 Agent 或技术人员使用，可打开 report.html 查看完整报告。")
             if not self.share_preview:
                 add("分享选项已改变，请按 R 重新生成预览。" if self.share_dirty else "请先按 C 完成一次检查，再按 7 生成求助内容。")
             else:
-                add("显示打开此页时的安全快照；R 刷新。复制不会上传，E 会重新预览最新内容。")
-                for title, body in share_sections(self.share_preview):
-                    add()
+                add("本页显示生成预览时的快照。分享前请核对实际内容。")
+                for title, body in privacy_sections(self.share_preview):
                     add(title, bold=True)
                     add(body, raw=True)
-                add()
-                add("接下来怎么做", bold=True)
-                add("传统搜索：按 S 复制，粘贴到搜索引擎；加入故障 App 名或错误码缩小结果。")
-                add("向人提问：按 P 复制，补充 App、实际操作和报错；核对脱敏后的内容再发送。")
-                add("交给 Agent：按 E 审阅并保存 ZIP，解压后先读 report.html，确认可分享，再将 ZIP 和 A 复制的交接词交给对方。")
+                for field, label in COPY_FIELDS.values():
+                    if self.share_preview.get(field):
+                        add()
+                        add(label, bold=True)
+                        add(self.share_preview[field], raw=True)
         elif self.page == 8:
             runtime = sample.get("proxy_runtime") or {}
             clients = runtime.get("clients") or []
@@ -544,7 +606,11 @@ class TerminalUI:
         while True:
             self.screen.erase()
             h, w = self.screen.getmaxyx()
-            rows = wrap("求助包已保存到本机\n\n" + str(path) + "\n\n1. 在 Finder 找到此 ZIP 并解压，用浏览器打开 report.html，核对将要分享的内容。\n2. 确认后，用 AirDrop、U 盘或其他方式把 ZIP 转到有网的设备。\n3. 向人求助时附上问题描述；交给其他 Agent 时，请它先读「交给Agent.md」，再结合结构化数据排查。\n4. 只想自行搜索时，返回后按 7、S，复制短搜索词粘贴到搜索引擎。\n\n工具没有上传文件；尚未读取的代理规则、节点和 App 内部请求需要接手者按说明补查。", max(1, w - 4))
+            if str(path).endswith(".md"):
+                message = f"AI 对话文件已保存到本机\n\n{path}\n\n把这个 .md 文件拖进 Cherry Studio / ChatGPT 的对话框，再发送“请按文件里的要求帮我排查”。"
+            else:
+                message = f"完整求助包已保存到本机\n\n{path}\n\n可将 ZIP 交给能解压的 Agent 或技术人员，解压后打开 report.html 核对内容。"
+            rows = wrap(message, max(1, w - 4))
             capacity = max(1, h - 3)
             offset = min(max(0, offset), max(0, len(rows) - capacity))
             for y, row in enumerate(rows[offset:offset + capacity], 1):
@@ -574,16 +640,15 @@ class TerminalUI:
         self.share_dirty = False
         return self.share_preview
 
-    def review_share(self, preview: dict[str, Any], content_key: str | None = None) -> bool:
+    def review_share(self, preview: dict[str, Any], content_key: str | None = None, *, save_ai: bool = False) -> bool:
         offset = 0
-        operation = "复制问题描述" if content_key == "question_text" else "复制 Agent 交接词" if content_key else "保存 ZIP 求助包"
-        sections = share_sections(preview)
         if content_key:
-            sections = [("本次将复制的全文", readable(preview.get(content_key)))] + sections[3:]
+            label = next(label for field, label in COPY_FIELDS.values() if field == content_key)
+            operation = "保存 AI 对话 .md" if save_ai else "复制" + label
+            sections = [(label, readable(preview.get(content_key)))] + privacy_sections(preview)
         else:
-            # Put scope and privacy first so the confirmation screen explains
-            # the consequence before offering the full textual preview.
-            sections = sections[3:] + sections[:3]
+            operation = "保存 ZIP 求助包"
+            sections = privacy_sections(preview)
             if preview.get("preview_text"):
                 sections.append(("实际分享内容预览", readable(preview["preview_text"])))
         while True:
@@ -625,21 +690,24 @@ class TerminalUI:
         if self.share_dirty:
             self.notice = "分享选项已改变，请按 R 重新生成预览后再复制。"
             return
-        field = {"s": "search_text", "p": "question_text", "a": "agent_prompt"}[key]
-        preview = self.share_preview if key == "s" and self.share_preview else self.prepare_share(state)
+        field, _ = COPY_FIELDS[key]
+        preview = self.share_preview or self.prepare_share(state)
         if not preview:
             return
+        if key == "f" and not preview.get("review_id"):
+            raise ValueError("未取得有效分享预览，请按 R 重新生成。")
         if key != "s" and not self.review_share(preview, field):
             self.notice = "已取消复制；剪贴板未改变。"
             return
-        content = str(preview.get(field) or "").strip()
-        if not content:
+        content = str(preview.get(field) or "")
+        if not content.strip():
             raise ValueError("没有可复制的内容，请按 R 重新生成。")
         try:
-            subprocess.run(["/usr/bin/pbcopy"], input=content, text=True, check=True, timeout=3)
+            copy_to_clipboard(content)
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError("复制失败，可在第 7 页查看全文，或按 E 保存含文本的求助包。" + str(exc)) from exc
-        self.notice = {"s": "已复制短搜索词。请到有网设备的搜索引擎粘贴，必要时加入故障 App 名。",
+        self.notice = {"f": "已复制 AI 对话全文，可粘贴到 Cherry Studio / ChatGPT 对话框。",
+                       "s": "已复制短搜索词。请到有网设备的搜索引擎粘贴，必要时加入故障 App 名。",
                        "p": "已复制问题描述。补充实际操作和 App 报错，核对后发送给协助排查的人。",
                        "a": "已复制 Agent 交接词。将它与已核对的 ZIP 一起交给另一台设备上的 Agent。"}[key]
 
@@ -682,6 +750,7 @@ class TerminalUI:
                 self.history_id, self.history_data = session_id, data
                 self.history_meta = sessions[selected]
                 self.issue_index = 0
+                self.remedy_index = 0
                 self.share_preview = {}
                 self.page, self.offset = 1, 0
                 self.notice = "正在查看历史记录。E 导出此记录；L 返回实时。"
@@ -692,6 +761,7 @@ class TerminalUI:
             return live_state
         return dict(live_state, samples=self.history_data.get("samples", []),
                     events=self.history_data.get("events", []), session_id=self.history_id,
+                    session_assessment=self.history_data.get("session_assessment", {}),
                     manual_proxy=self.history_data.get("manual_proxy", {}))
 
     def edit_manual_proxy(self, state: dict[str, Any]):
@@ -722,6 +792,7 @@ class TerminalUI:
         self.history_id, self.history_data = None, {}
         self.history_meta = {}
         self.issue_index = 0
+        self.remedy_index = 0
         self.share_preview = {}
         self.page, self.offset = 1, 0
 
@@ -735,10 +806,15 @@ class TerminalUI:
         elif key == "7" or (key == "r" and self.page == 7):
             self.page, self.offset = 7, 0
             self.prepare_share(state)
-        elif key in ("s", "p", "a") and self.page == 7:
+        elif key in COPY_FIELDS and self.page == 7:
             self.copy_share(key, state)
-        elif key in ("d", "o", "x", "k", "i") and self.page == 7:
-            if key == "i":
+        elif self.page == 7 and (key in SHARE_FLAGS or key in ("i", "v")):
+            if key == "v":
+                personal = self.share_profile != "personal"
+                self.share_profile = "personal" if personal else "private"
+                for option, _ in SHARE_FLAGS.values():
+                    self.share_options[option] = personal and option in ("include_domains", "include_proxy_details")
+            elif key == "i":
                 context = self.prompt("补充故障 App、操作与错误（最多 500 字；勿填链接密钥）", self.share_options.get("context", ""))
                 if context is None:
                     return
@@ -746,12 +822,34 @@ class TerminalUI:
                     raise ValueError("补充现象不能超过 500 字。")
                 self.share_options["context"] = context
             else:
-                option = {"d": "include_domains", "o": "include_notes", "x": "include_raw", "k": "include_connections"}[key]
+                self.share_profile = "custom"
+                option, _ = SHARE_FLAGS[key]
                 self.share_options[option] = not self.share_options.get(option, False)
             self.share_preview = {}
             self.share_dirty = True
             self.offset = 0
             self.notice = "分享选项已改变，旧预览已清除；按 R 重新生成，再核对并确认。"
+        elif self.page == 1 and key in ("[", "]", "y"):
+            displayed = self.display_state(state)
+            samples = displayed.get("samples") or []
+            remedies = samples[-1].get("remedies", []) if samples else []
+            if not remedies:
+                return
+            if key in ("[", "]"):
+                self.remedy_index = min(max(0, self.remedy_index + (1 if key == "]" else -1)), len(remedies) - 1)
+                rows = self.rows(displayed, max(1, self.screen.getmaxyx()[1] - 5))
+                self.offset = next((i for i, (line, _) in enumerate(rows) if line.startswith("可以自己尝试的修复")), 0)
+                return
+            remedy = remedies[min(self.remedy_index, len(remedies) - 1)]
+            commands = "\n".join(command["cmd"] for command in remedy["commands"])
+            if not commands:
+                self.notice = "本项可在界面操作，没有终端命令。"
+                return
+            try:
+                copy_to_clipboard(commands)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError("复制失败，可在概览页查看本项的完整命令。") from exc
+            self.notice = "已复制本项命令，请按说明选择需要的步骤。"
         elif key in ("[", "]") and self.page == 5:
             self.issue_index = max(0, self.issue_index + (-1 if key == "[" else 1))
             self.offset = 0
@@ -790,8 +888,10 @@ class TerminalUI:
                 self.notice = "当前检查结束后即可开始观察。"
             else:
                 self.manager.start(dict(self.options))
+                self.page = 6
                 self.notice = "正在观察；按 N 可记录切换网络、代理或应用的时间。"
-        elif key == "e":
+        elif key == "e" or (key == "w" and self.page == 7):
+            save_ai = key == "w"
             if self.share_dirty:
                 self.notice = "分享选项已改变，请按 7 回求助页重新生成预览。"
                 return
@@ -799,15 +899,17 @@ class TerminalUI:
             if not viewed.get("samples"):
                 self.notice = "没有完成的检查可导出，请先按 C 检查。"
                 return
-            preview = self.prepare_share(state)
+            preview = self.share_preview if save_ai else self.prepare_share(state)
             if not preview:
+                self.notice = "请按 R 生成预览，再核对并保存。"
                 return
-            if not self.review_share(preview):
+            if not preview.get("review_id") or (save_ai and not preview.get("ai_chat_text")):
+                raise ValueError("未取得有效分享预览，请按 7 或 R 重新生成。")
+            confirmed = self.review_share(preview, "ai_chat_text", save_ai=True) if save_ai else self.review_share(preview)
+            if not confirmed:
                 self.notice = "已取消导出，没有生成文件。"
                 return
-            if not preview.get("review_id"):
-                raise ValueError("未取得有效分享预览，请重新按 E。")
-            path = self.manager.export(session_id=self.history_id or state.get("session_id"), fmt="zip",
+            path = self.manager.export(session_id=self.history_id or state.get("session_id"), fmt="ai" if save_ai else "zip",
                                        review_id=preview["review_id"], reviewed=True)
             self.notice = "已导出：" + str(path)
             self.exported(path)

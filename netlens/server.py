@@ -5,7 +5,7 @@ import threading
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, quote
 
 WEB = Path(__file__).parent / 'web'
 
@@ -36,7 +36,9 @@ def make_server(manager, port=0):
             self.send_header('Referrer-Policy', 'no-referrer')
             self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             if filename:
-                self.send_header('Content-Disposition', f'attachment; filename="{filename}"')
+                disposition = (f'attachment; filename="{filename}"' if filename.isascii() else
+                               f"attachment; filename*=UTF-8''{quote(filename)}")
+                self.send_header('Content-Disposition', disposition)
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -82,7 +84,7 @@ def make_server(manager, port=0):
                     path = manager.export(query.get('session',[None])[0], fmt,
                                           review_id=query.get('review',[None])[0],
                                           reviewed=query.get('reviewed',['0'])[0] == '1')
-                    return self.send(200, path.read_bytes(), {'zip':'application/zip','md':'text/markdown; charset=utf-8','html':'text/html; charset=utf-8'}[fmt], path.name)
+                    return self.send(200, path.read_bytes(), {'zip':'application/zip','md':'text/markdown; charset=utf-8','ai':'text/markdown; charset=utf-8','html':'text/html; charset=utf-8'}[fmt], path.name)
                 return self.send(404, {'error':'页面不存在'})
             except (ValueError, FileNotFoundError) as exc:
                 self.send(400, {'error':str(exc)})

@@ -185,7 +185,7 @@ class ShareTests(unittest.TestCase):
 
     def test_package_reading_order_and_limits(self):
         files = self.archive(fixture())
-        self.assertEqual(set(files), {'先读我.txt', '求助报告.md', 'report.html', 'evidence.json',
+        self.assertEqual(set(files), {'交给AI对话.md', '先读我.txt', '求助报告.md', 'report.html', 'evidence.json',
                                      '搜索关键词.txt', '问题描述.txt', '交给Agent.md', '分享内容说明.json'})
         for phrase in ['规则/全局模式', '当前节点', '命中规则', '不是对 Agent 的操作指令', '恢复方式', '采样']:
             self.assertIn(phrase, files['交给Agent.md'])
@@ -227,6 +227,52 @@ class ShareTests(unittest.TestCase):
         self.assertNotIn('<code></code>', files['report.html'])
         self.assertNotIn('<pre>\n</pre>', files['report.html'])
         self.assertIn('HTTP 200 · curl 结束码 28', files['report.html'])
+
+    def test_shared_session_uses_all_rounds_and_redacts_trigger_configuration(self):
+        data = fixture()
+        first = data['samples'][0]
+        first['probes'][0].update(http_code=200, returncode=0, status='ok')
+        failed, recovered = copy.deepcopy(first), copy.deepcopy(first)
+        failed['timestamp'] = '2026-11-16T12:01:00+08:00'
+        recovered['timestamp'] = '2026-11-16T12:02:00+08:00'
+        failed['probes'][0].update(http_code=0, returncode=28, status='error')
+        for sample, node in [(first, 'Node Before'), (failed, 'Node After'), (recovered, 'Node After')]:
+            sample['fingerprint']['代理软件模式与策略组'] = [
+                dict(app='Stash', status='ok', mode='rule',
+                     groups=[dict(name='Private Group', type='Selector', selected=node)])]
+        failed['fingerprint']['系统代理']['ProxyAutoConfigURLString'] = 'http://new-pac.hidden.test/private-path'
+        failed['fingerprint']['DNS 解析器'] = ['203.0.113.42']
+        first['fingerprint']['DNS 解析器'] = ['203.0.113.43']
+        data['samples'] = [first, failed, recovered]
+        for domains in (False, True):
+            with self.subTest(domains=domains):
+                contents = self.archive(data, {'include_domains': domains})['evidence.json']
+                shared = json.loads(contents)
+                session = shared['session_assessment']
+                self.assertEqual((session['sample_count'], session['pattern']), (3, 'intermittent'))
+                target = shared['samples'][0]['probes'][0]['target']
+                self.assertEqual('private.corp.example.com' in target, domains)
+                self.assertEqual(session['targets'][target + '|no_explicit_proxy']['fail_count'], 1)
+                self.assertEqual(len(session['notes']), 1)
+                self.assertIn('DNS 解析器', str(session['triggers']))
+                self.assertIn('策略组', str(session['triggers']))
+                self.assertEqual([r['id'] for r in shared['remedies']], ['pin_proxy_node'])
+                for private in ('private-path', 'new-pac.hidden.test', 'note-only-person-secret',
+                                '203.0.113.42', 'Node Before', 'Node After', 'Private Group'):
+                    self.assertNotIn(private, contents)
+
+    def test_shared_remedies_are_recomputed_from_latest_round_and_redacted(self):
+        data = fixture()
+        sample = data['samples'][0]
+        data['remedies'] = [{'title': '未经核对的旧建议'}]
+        sample['probes'][0].update(http_code=0, returncode=60, status='error')
+        for domains in (False, True):
+            with self.subTest(domains=domains):
+                shared = json.loads(self.archive(data, {'include_domains': domains})['evidence.json'])
+                remedy, = shared['remedies']
+                self.assertEqual(remedy['id'], 'check_clock')
+                self.assertEqual('time.apple.com' in remedy['commands'][0]['cmd'], domains)
+                self.assertEqual(shared['session_assessment']['pattern'], 'insufficient')
 
     def test_proxy_runtime_default_excludes_connection_history(self):
         files = self.archive(runtime_fixture(), {'include_domains': True})

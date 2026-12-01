@@ -1,4 +1,7 @@
 """Evidence-based explanations and reversible next steps; no network mutations."""
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from datetime import datetime
 from urllib.parse import urlsplit
 
 SCOPE = ('读取这台 Mac 的 Wi‑Fi/有线接口、路由、DNS、系统代理和 VPN 设置，再用 curl 向所选网址发送一次不带账号信息的 GET 请求。'
@@ -267,4 +270,221 @@ def assess(sample):
     ]
     for check in checks:
         check['status_text'] = {'ok': '已完成', 'warn': '需查看', 'error': '失败', 'unknown': '未取得完整结果', 'info': '未设置，已跳过'}[check['status']]
-    return dict(title=title, level=level, explanation=explanation, next_action=next_action, scope=SCOPE, issues=issues, checks=checks)
+    return dict(snapshot_note="这是单次快照，无法判断偶发问题；如果故障时有时无，请使用持续观察。",
+                title=title, level=level, explanation=explanation, next_action=next_action, scope=SCOPE, issues=issues, checks=checks)
+
+
+def _readable_value(value):
+    if value is None:
+        return '未记录'
+    if isinstance(value, str):
+        if value.startswith('status:'):
+            state = value.split(':', 1)[1].strip()
+            return {'active': '接口已启用（active）', 'inactive': '接口未启用（inactive）'}.get(state, '接口状态 ' + state)
+        if value.startswith('inet '): return 'IPv4 地址 ' + value[5:]
+        if value.startswith('inet6 '): return 'IPv6 地址 ' + value[6:]
+        return value
+    if isinstance(value, list): return '、'.join(_readable_value(v) for v in value) or '无'
+    return str(value)
+
+
+def _probe_change_value(value):
+    if value is None: return '未检查'
+    pieces = str(value).split(':', 2)
+    code, status = pieces[0], pieces[1] if len(pieces) > 1 else ''
+    curl_code = pieces[2] if len(pieces) > 2 else ''
+    failures = {'5': '代理地址解析失败', '6': 'DNS 解析失败', '7': 'TCP 连接失败', '28': '请求超时', '35': 'TLS 握手失败', '60': '证书校验失败', '52': '连接被关闭', '56': '接收数据失败', '97': '代理协议协商失败'}
+    if code == '0':
+        reason = failures.get(curl_code, '检查失败' if status == 'error' else '检查未完成')
+        return '未收到 HTTP 响应（' + reason + '）'
+    suffix = '网页下载超时' if curl_code == '28' else '达到工具下载量上限' if curl_code == '63' else {'ok': '下载完成', 'warn': '需查看下载结果或状态码', 'error': '检查失败', 'unknown': '结果未完整取得'}.get(status, status)
+    return 'HTTP ' + code + ('，' + suffix if suffix else '')
+
+
+def describe_change(key, before, after):
+    if key == '探测状态' and isinstance(before, dict) and isinstance(after, dict):
+        lines = []
+        for target in sorted(before.keys() | after.keys()):
+            if before.get(target) == after.get(target): continue
+            url, _, route = target.partition('|')
+            host = urlsplit(url).hostname or url
+            method = '通过本机代理' if route == 'explicit_proxy' else '未额外指定代理'
+            lines.append(f'{host}（{method}）：{_probe_change_value(before.get(target))} → {_probe_change_value(after.get(target))}')
+        return '；'.join(lines)
+    if isinstance(before, list) and isinstance(after, list) and all(isinstance(x, str) for x in before + after):
+        added = [x for x in after if x not in before]
+        removed = [x for x in before if x not in after]
+        parts = []
+        if added: parts.append('新增 ' + '、'.join(_readable_value(x) for x in added[:8]) + (' 等' if len(added) > 8 else ''))
+        if removed: parts.append('移除 ' + '、'.join(_readable_value(x) for x in removed[:8]) + (' 等' if len(removed) > 8 else ''))
+        return key + '：' + ('，'.join(parts) or '顺序发生变化')
+    if isinstance(before, dict) and isinstance(after, dict):
+        changed = [k for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)]
+        return key + '：' + '，'.join(describe_change(k, before.get(k), after.get(k)) for k in changed)
+    return f'{key}：{_readable_value(before)} → {_readable_value(after)}'
+
+
+def probe_outcome(probe, evidence):
+    category = _category(probe, _code(probe, evidence))
+    # 收到 HTTP 状态码且正常、跳转、认证/限流或触及下载上限，均计为网络可达。
+    # 收到响应后下载超时等情况仍计为失败，与单轮的 HTTP 响应数分开统计。
+    return category, bool(probe.get('http_code')) and category in {
+        'ok', 'redirect', '401', '403', '407', '429', 'size_limit'}
+
+
+def _session_pattern(states):
+    if len(states) < 3 or None in states:
+        reason = '样本不足，至少观察 3 轮。' if len(states) < 3 else '部分轮次缺少网址检查结果，无法判断完整的变化过程。'
+        return 'insufficient', '观察资料不足', 'unknown', reason
+    transitions = sum(a != b for a, b in zip(states, states[1:]))
+    if transitions == 0:
+        if states[0]:
+            return 'stable_ok', '观察期间持续可达', 'ok', '每轮检查的全部网址及路径均可达。'
+        return 'persistent_fail', '每轮均有连接失败', 'error', '每轮至少有一项网址或路径检查失败。'
+    if transitions > 1:
+        return 'intermittent', '连接时好时坏', 'warn', '观察期间多次在全部可达与出现失败之间切换。'
+    if states[-1]:
+        return 'recovered', '连接已恢复', 'ok', '前段观察出现失败，随后各轮均可达。'
+    return 'degrading', '连接由可达转为失败', 'error', '前段观察全部可达，随后各轮出现失败。'
+
+
+def _session_scope(failed_targets, compared_routes, failed_rounds, all_failed_rounds):
+    if not failed_rounds:
+        return 'none', '没有观察到失败。'
+    if all_failed_rounds * 2 > failed_rounds:
+        return 'all_targets', '多数失败轮次中，所有受测网址在各条受测路径上都失败，可先排查本机网络及出口。'
+    if compared_routes == {'explicit_proxy'}:
+        return 'proxy_path_only', '失败仅出现在指定代理的路径，同轮同一网址的另一条路径可达。'
+    if compared_routes == {'no_explicit_proxy'}:
+        return 'direct_path_only', '失败仅出现在未单独指定代理的路径，同轮同一网址通过指定代理可达。'
+    if len(failed_targets) == 1:
+        return 'single_target', '观察到的失败集中在一个网址。'
+    return 'none', '失败分散在不同网址或路径，现有结果无法归入单一范围。'
+
+
+def _onset_changes(previous, current):
+    if not isinstance(previous, dict) or not isinstance(current, dict):
+        return []
+    changes = []
+    # 只比较两轮均有记录的配置；探测状态是故障现象，不作为配置变化。
+    for key in sorted(previous.keys() & current.keys()):
+        old, new = previous[key], current[key]
+        if old == new or key in {'探测状态', '目标系统解析'}:
+            continue
+        if key == '代理软件模式与策略组' and isinstance(old, list) and isinstance(new, list):
+            def clients(items):
+                return {c['app']: c for c in items if isinstance(c, dict) and c.get('app')}
+            before, after = clients(old), clients(new)
+            for app in sorted(before.keys() & after.keys()):
+                a, b = before[app], after[app]
+                if a.get('mode') and b.get('mode') and a['mode'] != b['mode']:
+                    changes.append(describe_change('代理软件模式', a['mode'], b['mode']))
+                # 接口读取失败也会留下空组列表，不能据此判为节点切换。
+                groups_known = all(isinstance(c.get('groups'), list) and
+                                   (c['groups'] or c.get('status') == 'ok') for c in (a, b))
+                if groups_known and a['groups'] != b['groups']:
+                    changes.append('策略组配置或所选节点发生变化。')
+            if before.keys() != after.keys() or any(before[k].get('status') != after[k].get('status')
+                                                   for k in before.keys() & after.keys()):
+                changes.append('可读取的代理软件或其读取状态发生变化。')
+        else:
+            changes.append(describe_change(key, old, new))
+    return changes
+
+
+def _target_stats(observations):
+    failures = Counter()
+    streak = longest = 0
+    times = []
+    previous = -2
+    for index, reachable, category, latency in observations:
+        if not reachable:
+            failures[category] += 1
+        streak = 0 if reachable else (streak + 1 if index == previous + 1 else 1)
+        longest = max(longest, streak)
+        previous = index
+        if isinstance(latency, (float, int)):
+            times.append(latency)
+    times.sort()
+
+    def percentile(fraction):
+        if not times:
+            return None
+        pos = (len(times) - 1) * fraction
+        lo = int(pos)
+        return round(times[lo] + (times[min(lo + 1, len(times) - 1)] - times[lo]) * (pos - lo), 2)
+
+    fail_count = sum(failures.values())
+    return dict(success_rate=(len(observations) - fail_count) / len(observations),
+                fail_count=fail_count, longest_fail_streak=longest,
+                first_state='ok' if observations[0][1] else 'fail',
+                last_state='ok' if observations[-1][1] else 'fail',
+                main_error=failures.most_common(1)[0][0] if failures else None,
+                latency=dict(p50=percentile(.5), p95=percentile(.95), max=times[-1] if times else None))
+
+
+def _session_notes(samples, events):
+    def instant(value):
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    dated = [(time, sample) for sample in samples if (time := instant(sample.get('timestamp'))) is not None]
+    times = [time for time, _ in dated]
+    def title(i):
+        if 0 <= i < len(dated):
+            sample = dated[i][1]
+            return (sample.get('summary') or {}).get('title') or assess(sample)['title']
+        return None
+
+    notes = []
+    for event in events:
+        if event.get('title') == '人工标记':
+            stamp = event.get('timestamp')
+            t = instant(stamp)
+            # 同一秒记录的采样归入标记之前；按真实时间比较，支持时区变化。
+            i = bisect_right(times, t) if t is not None else None
+            notes.append(dict(timestamp=stamp, before=title(i - 1) if i is not None else None,
+                              after=title(i) if i is not None else None))
+    return notes
+
+
+def assess_session(samples, events):
+    observations = defaultdict(list)
+    states, triggers = [], []
+    failed_targets, compared_routes = set(), set()
+    failed_rounds = all_failed_rounds = 0
+    for index, sample in enumerate(samples):
+        results = {}
+        for probe in sample.get('probes') or []:
+            target, route = probe.get('target'), probe.get('route')
+            if not target or not route:
+                continue
+            category, reachable = probe_outcome(probe, sample.get('evidence') or [])
+            results[target, route] = reachable
+            observations[f'{target}|{route}'].append((index, reachable, category, probe.get('latency_ms')))
+        state = all(results.values()) if results else None
+        if state is False:
+            failed_rounds += 1
+            all_failed_rounds += not any(results.values())
+            for (target, route), reachable in results.items():
+                if not reachable:
+                    failed_targets.add(target)
+                    other = 'no_explicit_proxy' if route == 'explicit_proxy' else 'explicit_proxy'
+                    compared_routes.add(route if results.get((target, other)) else None)
+            if not states or states[-1] is not False:
+                previous = (samples[index - 1].get('fingerprint') or {}) if index else {}
+                changes = _onset_changes(previous, sample.get('fingerprint') or {})
+                triggers.append(dict(timestamp=sample.get('timestamp'), changes=changes))
+        states.append(state)
+    pattern, title, level, explanation = _session_pattern(states)
+    scope, scope_explanation = _session_scope(failed_targets, compared_routes, failed_rounds, all_failed_rounds)
+    if pattern == 'insufficient':
+        scope, scope_explanation = 'none', '缺少完整观察结果，暂不判断故障范围。'
+    return dict(sample_count=len(samples), started=samples[0].get('timestamp') if samples else None,
+                ended=samples[-1].get('timestamp') if samples else None, enough=len(samples) >= 3,
+                pattern=pattern, title=title, level=level, explanation=explanation,
+                scope=scope, scope_explanation=scope_explanation,
+                targets={key: _target_stats(rows) for key, rows in observations.items()},
+                triggers=triggers, notes=_session_notes(samples, events))

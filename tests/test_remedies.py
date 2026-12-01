@@ -1,0 +1,164 @@
+import tempfile
+import unittest
+
+from netlens.manager import Manager
+from netlens.remedies import remedies
+
+
+DIRECT = 'no_explicit_proxy'
+PROXY = 'explicit_proxy'
+
+
+def probe(code, target='https://one.example/', route=DIRECT, http=0):
+    return dict(target=target, route=route, http_code=http, returncode=code)
+
+
+def sample(*probes, fp=None, evidence=()):
+    return dict(probes=list(probes), fingerprint=fp or {}, evidence=list(evidence))
+
+
+class RemediesTest(unittest.TestCase):
+    def hits(self, data, session=None):
+        found = remedies(data, session)
+        for item in found:
+            for key in ('title', 'evidence', 'gui_steps', 'explanation', 'undo', 'verify'):
+                self.assertTrue(item[key])
+            self.assertIn(item['risk'], ('低', '中'))
+            for command in item['commands']:
+                self.assertIsInstance(command['needs_admin'], bool)
+                self.assertTrue(command['note'])
+        return {item['id']: item for item in found}
+
+    def test_malformed_fields_skip_only_dependent_remedies(self):
+        proxy = dict(HTTPEnable='1', HTTPProxy='localhost', HTTPPort='7890')
+        route_error = dict(id='route4', status='unknown', error='route: not in table')
+        for invalid in ('未知', 1, [], None):
+            for key in ('系统代理', 'IPv4 默认路由', '本进程代理变量'):
+                with self.subTest(key=key, invalid=invalid):
+                    fp = {key: invalid, 'TCP 监听地址': []}
+                    self.assertEqual(set(self.hits(sample(probe(60), fp=fp, evidence=[route_error]))),
+                                     {'check_clock'})
+        for listeners in (None, '本机:7890', {}, [None], ['*:65536']):
+            with self.subTest(listeners=listeners):
+                fp = {'系统代理': proxy, '本进程代理变量': {'https_proxy': 'localhost:7890'},
+                      'TCP 监听地址': listeners}
+                self.assertEqual(set(self.hits(sample(probe(60), fp=fp))), {'check_clock'})
+
+    def test_malformed_tunnel_fields_are_unknown(self):
+        for interface, processes in ((None, []), ([], []), (123, []), ('utun0', {}),
+                                     ('utun0', '未记录'), ('utun0', None)):
+            with self.subTest(interface=interface, processes=processes):
+                fp = {'IPv4 默认路由': {'interface': interface}, '可见代理进程': processes}
+                self.assertFalse(remedies(sample(fp=fp)))
+
+    def test_manager_can_present_and_list_legacy_fingerprints(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = Manager(directory)
+            for index, fp in enumerate(('旧版摘要', {'系统代理': '未知', 'IPv4 默认路由': 'en0'})):
+                record = sample(probe(60), fp=fp)
+                record['timestamp'] = f'2026-12-01T12:0{index}:00+08:00'
+                manager.samples.append(record)
+                manager._append('sample', record)
+            state = manager.state()
+            self.assertEqual(state['sessions'][0]['count'], 2)
+            self.assertEqual(state['session_assessment']['sample_count'], 2)
+            for item in state['samples']:
+                self.assertEqual([r['id'] for r in item['remedies']], ['check_clock'])
+            reopened = Manager(directory)
+            self.assertEqual(reopened.sessions()[0]['count'], 2)
+            self.assertEqual(reopened.history(manager.session_id)['samples'], state['samples'])
+
+    def test_stale_system_proxy(self):
+        for protocol, switch, host in [('HTTP', 'webproxy', 'localhost'), ('HTTPS', 'securewebproxy', '::1'),
+                                       ('SOCKS', 'socksfirewallproxy', '127.0.0.2')]:
+            fields = {protocol + 'Enable': '1', protocol + 'Proxy': host, protocol + 'Port': '7890'}
+            fp = {'系统代理': fields, 'TCP 监听地址': ['*:17890']}
+            item = self.hits(sample(fp=fp))['stale_system_proxy']
+            self.assertEqual([cmd['cmd'] for cmd in item['commands']], [f'networksetup -set{switch}state "Wi-Fi" off'])
+
+    def test_system_proxy_requires_complete_local_evidence(self):
+        fields = dict(HTTPEnable='1', HTTPProxy='127.0.0.1', HTTPPort='7890')
+        for changed, listeners in [({}, ['*:7890']), ({'HTTPEnable': '0'}, []), ({'HTTPPort': 'bad'}, []),
+                                   ({'HTTPProxy': 'proxy.example'}, []), ({}, None)]:
+            self.assertNotIn('stale_system_proxy', self.hits(sample(fp={'系统代理': dict(fields, **changed),
+                                                                      'TCP 监听地址': listeners})))
+        self.assertFalse(self.hits(sample(fp={'系统代理': fields, 'TCP 监听地址': []},
+                                          evidence=[dict(id='listeners', status='unknown')])))
+
+    def test_tunnel_without_visible_proxy(self):
+        for iface in ('utun0', 'tun5', 'tap2'):
+            fp = {'IPv4 默认路由': {'interface': iface}, '可见代理进程': []}
+            self.assertTrue(self.hits(sample(fp=fp))['tunnel_route']['commands'])
+
+    def test_tunnel_requires_both_observations(self):
+        for fp in [{'IPv4 默认路由': {'interface': 'utun1'}},
+                   {'IPv4 默认路由': {'interface': 'utun1'}, '可见代理进程': ['Surge']},
+                   {'IPv4 默认路由': {'interface': 'en0'}, '隧道接口': ['utun0'], '可见代理进程': []}]:
+            self.assertNotIn('tunnel_route', self.hits(sample(fp=fp)))
+        self.assertNotIn('tunnel_route', self.hits(sample(fp={'IPv4 默认路由': {'interface': 'utun0'}, '可见代理进程': []},
+                                                         evidence=[dict(id='processes', status='unknown')])))
+
+    def test_dns_only_with_another_reachable_target(self):
+        item = self.hits(sample(probe(6), probe(0, 'https://two.example/', http=403)))['dns_failure']
+        self.assertTrue(item['commands'][0]['needs_admin'])
+        self.assertIn('Wi-Fi empty', item['undo'])
+
+    def test_dns_requires_other_site_and_no_other_failure(self):
+        for data in [sample(probe(6)), sample(probe(6), probe(0, route=PROXY, http=200)),
+                     sample(probe(6), probe(28), probe(0, 'https://two.example/', http=200))]:
+            self.assertNotIn('dns_failure', self.hits(data))
+
+    def test_renew_network_on_tcp_or_confirmed_missing_route(self):
+        for data in [sample(probe(7), probe(28, 'https://two.example/')),
+                     sample(fp={'IPv4 默认路由': {}}, evidence=[dict(id='route4', status='unknown', error='route: not in table')])]:
+            self.assertIn('renew_network', self.hits(data))
+
+    def test_renew_network_requires_complete_route_or_probe_evidence(self):
+        for data in [sample(fp={'IPv4 默认路由': {}}, evidence=[dict(id='route4', status='unknown', error='无法运行')]),
+                     sample(probe(28), probe(0, 'https://two.example/', http=200)),
+                     sample(probe(7), probe(7, 'https://two.example/', PROXY)), sample(probe(60))]:
+            self.assertNotIn('renew_network', self.hits(data))
+
+    def test_proxy_failure_same_target(self):
+        self.assertIn('proxy_path_failure', self.hits(sample(probe(63, http=200), probe(7, route=PROXY))))
+
+    def test_proxy_failure_requires_paired_different_results(self):
+        for data in [sample(probe(0, http=200), probe(7, 'https://two.example/', PROXY)),
+                     sample(probe(28, http=200), probe(7, route=PROXY))]:
+            self.assertNotIn('proxy_path_failure', self.hits(data))
+
+    def test_direct_failure_same_target(self):
+        self.assertIn('direct_path_failure', self.hits(sample(probe(28), probe(0, route=PROXY, http=302))))
+
+    def test_direct_failure_requires_paired_different_results(self):
+        for data in [sample(probe(28), probe(0, 'https://two.example/', PROXY, 200)),
+                     sample(probe(28), probe(28, route=PROXY, http=200))]:
+            self.assertNotIn('direct_path_failure', self.hits(data))
+
+    def test_tls_and_certificate(self):
+        for code in (35, 60):
+            self.assertTrue(self.hits(sample(probe(code)))['check_clock']['commands'][0]['needs_admin'])
+
+    def test_clock_not_suggested_for_other_failure(self):
+        self.assertNotIn('check_clock', self.hits(sample(probe(28))))
+
+    def test_stale_proxy_variables(self):
+        for value in ['http://localhost:7890', 'socks5h://[::1]:7890', '127.0.0.1:7890']:
+            data = sample(fp={'TCP 监听地址': [], '本进程代理变量': {'HTTPS_PROXY': value}})
+            self.assertIn('stale_proxy_env', self.hits(data))
+
+    def test_proxy_variables_require_valid_visible_ports(self):
+        for key, value, ports in [('no_proxy', 'localhost:7890', []), ('HTTPS_PROXY', 'http://remote.example:7890', []),
+                                  ('all_proxy', 'http://[bad:port', []), ('http_proxy', 'localhost:7890', None),
+                                  ('http_proxy', 'localhost:7890', ['[::1]:7890'])]:
+            self.assertNotIn('stale_proxy_env', self.hits(sample(fp={'TCP 监听地址': ports, '本进程代理变量': {key: value}})))
+
+    def test_pin_node(self):
+        session = dict(pattern='intermittent', triggers=[dict(changes=['策略组：选择发生变化'])])
+        self.assertIn('pin_proxy_node', self.hits(sample(), session))
+
+    def test_pin_requires_intermittent_and_selection_change(self):
+        for pattern, changes in [('stable_ok', ['策略组：选择发生变化']), ('intermittent', ['代理软件模式：已变化']),
+                                 ('intermittent', ['DNS 解析器：新增 节点.example'])]:
+            self.assertNotIn('pin_proxy_node', self.hits(sample(), dict(pattern=pattern, triggers=[dict(changes=changes)])))
+        self.assertNotIn('pin_proxy_node', self.hits(sample()))

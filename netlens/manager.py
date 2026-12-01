@@ -11,6 +11,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from .diagnosis import assess, assess_session, describe_change
+from .remedies import remedies
 from .report import export_report, reject_credentials, validate_manual_proxy
 
 
@@ -21,61 +23,11 @@ def now():
     return datetime.now().astimezone().isoformat(timespec='seconds')
 
 
-def _readable_value(value):
-    if value is None:
-        return '未记录'
-    if isinstance(value, str):
-        if value.startswith('status:'):
-            state = value.split(':', 1)[1].strip()
-            return {'active': '接口已启用（active）', 'inactive': '接口未启用（inactive）'}.get(state, '接口状态 ' + state)
-        if value.startswith('inet '): return 'IPv4 地址 ' + value[5:]
-        if value.startswith('inet6 '): return 'IPv6 地址 ' + value[6:]
-        return value
-    if isinstance(value, list): return '、'.join(_readable_value(v) for v in value) or '无'
-    return str(value)
-
-
-def _probe_change_value(value):
-    if value is None: return '未检查'
-    pieces = str(value).split(':', 2)
-    code, status = pieces[0], pieces[1] if len(pieces) > 1 else ''
-    curl_code = pieces[2] if len(pieces) > 2 else ''
-    failures = {'5': '代理地址解析失败', '6': 'DNS 解析失败', '7': 'TCP 连接失败', '28': '请求超时', '35': 'TLS 握手失败', '60': '证书校验失败', '52': '连接被关闭', '56': '接收数据失败', '97': '代理协议协商失败'}
-    if code == '0':
-        reason = failures.get(curl_code, '检查失败' if status == 'error' else '检查未完成')
-        return '未收到 HTTP 响应（' + reason + '）'
-    suffix = '网页下载超时' if curl_code == '28' else '达到工具下载量上限' if curl_code == '63' else {'ok': '下载完成', 'warn': '需查看下载结果或状态码', 'error': '检查失败', 'unknown': '结果未完整取得'}.get(status, status)
-    return 'HTTP ' + code + ('，' + suffix if suffix else '')
-
-
-def describe_change(key, before, after):
-    if key == '探测状态' and isinstance(before, dict) and isinstance(after, dict):
-        lines = []
-        for target in sorted(before.keys() | after.keys()):
-            if before.get(target) == after.get(target): continue
-            url, _, route = target.partition('|')
-            host = urlsplit(url).hostname or url
-            method = '通过本机代理' if route == 'explicit_proxy' else '未额外指定代理'
-            lines.append(f'{host}（{method}）：{_probe_change_value(before.get(target))} → {_probe_change_value(after.get(target))}')
-        return '；'.join(lines)
-    if isinstance(before, list) and isinstance(after, list) and all(isinstance(x, str) for x in before + after):
-        added = [x for x in after if x not in before]
-        removed = [x for x in before if x not in after]
-        parts = []
-        if added: parts.append('新增 ' + '、'.join(_readable_value(x) for x in added[:8]) + (' 等' if len(added) > 8 else ''))
-        if removed: parts.append('移除 ' + '、'.join(_readable_value(x) for x in removed[:8]) + (' 等' if len(removed) > 8 else ''))
-        return key + '：' + ('，'.join(parts) or '顺序发生变化')
-    if isinstance(before, dict) and isinstance(after, dict):
-        changed = [k for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)]
-        return key + '：' + '，'.join(describe_change(k, before.get(k), after.get(k)) for k in changed)
-    return f'{key}：{_readable_value(before)} → {_readable_value(after)}'
-
-
-def present_sample(sample):
+def present_sample(sample, session=None):
     """Apply current explanations to legacy evidence without rewriting saved files."""
-    from .diagnosis import assess
     result = copy.deepcopy(sample)
     result['assessment'] = assess(result)
+    result['remedies'] = remedies(result, session)
     result['summary'] = {**result.get('summary', {}),
                          'title': result['assessment']['title'],
                          'level': result['assessment']['level'],
@@ -83,10 +35,17 @@ def present_sample(sample):
     return result
 
 
+def _present_samples(samples, session):
+    # 会话级建议只附在最新一轮，避免把后来观察到的证据写进早期快照。
+    return [present_sample(sample, session if i == len(samples) - 1 else None)
+            for i, sample in enumerate(samples)]
+
+
 def present_history(result):
-    result = copy.deepcopy(result)
-    result['samples'] = [present_sample(s) for s in result.get('samples', [])]
-    return result
+    samples = result.get('samples', [])
+    session = assess_session(samples, result.get('events', []))
+    history = {k: copy.deepcopy(v) for k, v in result.items() if k != 'samples'}
+    return {**history, 'samples': _present_samples(samples, session), 'session_assessment': session}
 
 
 class Manager:
@@ -492,11 +451,13 @@ class Manager:
 
     def state(self):
         with self.lock:
-            return copy.deepcopy(dict(busy=self.busy, monitoring=self.monitoring, interval=self.interval,
+            session = assess_session(self.samples, self.events)
+            return dict(busy=self.busy, monitoring=self.monitoring, interval=self.interval,
                 duration=self.duration, remaining=max(0, int(self.deadline-time.monotonic())) if self.monitoring else 0,
-                error=self.error, samples=[present_sample(s) for s in self.samples[-300:]], events=self.events[-1000:],
-                sessions=self._sessions(), session_id=self.session_id, data_dir=str(self.directory),
-                manual_proxy=self.manual_proxy, prefs=self.prefs))
+                error=self.error, samples=_present_samples(self.samples[-300:], session), events=copy.deepcopy(self.events[-1000:]),
+                session_assessment=session,
+                sessions=copy.deepcopy(self._sessions()), session_id=self.session_id, data_dir=str(self.directory),
+                manual_proxy=copy.deepcopy(self.manual_proxy), prefs=copy.deepcopy(self.prefs))
 
     def prepare_share(self, session_id=None, options=None):
         """Freeze the selected period so exported content matches the reviewed preview."""
@@ -532,8 +493,8 @@ class Manager:
                     raise ValueError('所选记录已被删除，无法导出。')
                 snapshot, choices = copy.deepcopy(review['data']), copy.deepcopy(review['options'])
             return export_report(snapshot, self.directory / 'exports', fmt, choices)
-        if options:
-            raise ValueError('自定义分享内容需要先生成预览并确认。')
+        if fmt == 'ai' or options:
+            raise ValueError('请先生成分享预览，核对后确认保存。')
         # CLI / older integrations receive the minimum-data, redacted default profile.
         return export_report(self.history(session_id), self.directory / 'exports', fmt)
 

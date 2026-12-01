@@ -167,6 +167,36 @@ assert.match(safe,/HTTP 403/);assert.match(safe,/curl 28/);assert.match(safe,/�
 assert(!/999|Infinity/.test(sandbox.safeProbeText({http_code:999,returncode:999,dns_ms:Infinity})));
 for(const [id,category] of [['probe_no_explicit_proxy_example','probe'],['scutil_dns','dns'],['proxy_apps','proxy'],['default_route','network'],['system_log','logs']])assert.equal(sandbox.evidenceCategory({id}),category);
 vm.runInContext(section('  function snapshotChanges(', '  function renderSampleComparison('),sandbox);sandbox.stringify=v=>String(v);
+{
+ const elements=new Map(), copied=[];
+ function makeNode(tag,cls,text){
+   return {tag,cls,text,children:[],classList:{toggle(name,value){this[name]=value;}},
+     append(...children){this.children.push(...children);},replaceChildren(){this.children=[];},
+     setAttribute(name,value){this[name]=value;},addEventListener(name,cb){this[name]=cb;}};
+ }
+ const test={el:makeNode,icon:()=>makeNode('svg'),time:value=>value,list:sandbox.list,
+   copyToolText:text=>copied.push(text),$:id=>{if(!elements.has(id))elements.set(id,makeNode('div'));return elements.get(id);}};
+ vm.createContext(test);
+ vm.runInContext(section('  function renderRepairs(', '  function renderTimeline('),test);
+ test.renderSessionConclusion({enough:false,sample_count:2},9);
+ assert.match(test.$('session-conclusion').children[0].text,/已观察 2 轮，至少 3 轮/);
+ test.renderSessionConclusion({enough:true,title:'连接时好时坏',explanation:'多次切换',scope_explanation:'仅指定代理失败',
+   targets:{'https://one.example/|explicit_proxy':{success_rate:2/3,longest_fail_streak:1,latency:{p50:0,p95:null}}},
+   triggers:[{timestamp:'12:30',changes:['策略组变化']}]},3);
+ const conclusion=JSON.stringify(test.$('session-conclusion').children);
+ for(const value of ['连接时好时坏','仅指定代理失败','https://one.example/','指定本机代理','成功率 66.7%','最长连续失败 1 轮','P50 0 毫秒','P95 未取得','12:30 · 策略组变化'])assert(conclusion.includes(value),value);
+ test.renderRepairs({assessment:{snapshot_note:'单次快照'},remedies:[{title:'刷新 DNS 缓存',risk:'低',evidence:'解析失败',
+   explanation:'重新查询',gui_steps:['打开设置'],commands:[{cmd:'示例命令',needs_admin:true,note:'刷新缓存'}],undo:'恢复原值',verify:'重新检查'}]});
+ assert.equal(test.$('snapshot-note').textContent,'单次快照');
+ const card=test.$('repair-options').children[0],body=card.children[1];
+ assert.equal(card.open,true);assert.equal(test.$('repair-section').classList.hidden,false);
+ for(const value of ['风险：低','解析失败','重新查询','打开设置','需要管理员密码','恢复原值','重新检查'])assert(JSON.stringify(card).includes(value),value);
+ const row=body.children.find(node=>node.cls==='repair-command');
+ row.children.find(node=>node.tag==='button').click();
+ assert.deepEqual(copied,['示例命令']);
+ test.renderRepairs(null);assert.equal(test.$('repair-section').classList.hidden,true);
+ assert.equal(test.$('repair-options').children.length,0);assert.equal(test.$('snapshot-guidance').classList.hidden,true);
+}
 const before={facts:[{id:'dns',label:'DNS',value:'10.0.0.1'}],proxy_runtime:{clients:[{app:'Stash',mode:'rule',groups:[{name:'Proxy',selected:'A'}]}]},probes:[]};
 const after={facts:[{id:'dns',label:'DNS',value:'10.0.0.2'}],proxy_runtime:{clients:[{app:'Stash',mode:'global',groups:[{name:'Proxy',selected:'B'}]}]},probes:[]};
 assert.equal(sandbox.snapshotChanges(before,after).length,3);assert.match(sandbox.snapshotChanges(null,after)[0],/第一次/);

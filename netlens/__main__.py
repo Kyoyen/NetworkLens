@@ -16,7 +16,8 @@ def main():
     parser.add_argument('--proxy', default='', help='选填本机 HTTP/SOCKS5 代理，例如 http://127.0.0.1:7890')
     parser.add_argument('--logs', action='store_true', help='读取最近 5 分钟系统网络日志（可能受权限限制）')
     parser.add_argument('--session', help='导出历史记录编号')
-    parser.add_argument('--format', default='zip', choices=['zip','md','html'])
+    parser.add_argument('--format', default='zip', choices=['zip','md','html'],
+                        help='命令行导出格式，默认 zip。导出 AI 对话 Markdown 请在图形界面或终端界面的“搜索与求助”中预览并确认。')
     args = parser.parse_args()
     os.umask(0o077)
     manager = Manager(args.data_dir)

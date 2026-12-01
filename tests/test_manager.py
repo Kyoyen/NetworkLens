@@ -40,6 +40,46 @@ class ManagerTest(unittest.TestCase):
         data=self.m.history(sid)
         self.assertEqual(len(data['samples']),1)
         self.assertEqual(len(data['warnings']),1)
+
+    def test_session_diagnosis_uses_rounds_and_notes_outside_state_window(self):
+        first = sample()
+        first['probes'] = [dict(target='https://example.test/', route='no_explicit_proxy',
+                                http_code=0, returncode=7, status='error')]
+        later = sample()
+        later['probes'] = [{**first['probes'][0], 'http_code': 200, 'returncode': 0, 'status': 'ok'}]
+        self.m.samples = [first] + [later] * 300
+        self.m.events = [dict(timestamp=first['timestamp'], title='人工标记', detail='断连')] + [
+            dict(timestamp=later['timestamp'], title='状态变化')] * 1000
+
+        state = self.m.state()
+        assessment = state['session_assessment']
+        self.assertEqual(assessment['sample_count'], 301)
+        self.assertEqual(assessment['pattern'], 'recovered')
+        self.assertEqual(len(assessment['notes']), 1)
+        self.assertEqual(len(state['samples']), 300)
+        self.assertEqual(len(state['events']), 1000)
+
+    def test_selected_history_recalculates_remedies_without_rewriting_record(self):
+        result = sample()
+        result['probes'] = [dict(target='https://example.test/', route='no_explicit_proxy',
+                                 http_code=0, returncode=60, status='error')]
+        self.m.collector = lambda **kwargs: result
+        for _ in range(3):
+            self.m.collect()
+            self.m.worker.join(2)
+        original = self.m._path().read_bytes()
+        session_id = self.m.session_id
+        current = self.m.state()
+        self.m._new_session()
+        historical = self.m.history(session_id)
+
+        self.assertEqual(current['session_assessment'], historical['session_assessment'])
+        self.assertEqual(historical['session_assessment']['pattern'], 'persistent_fail')
+        self.assertEqual(self.m.state()['session_assessment']['sample_count'], 0)
+        self.assertTrue(any('sntp' in cmd['cmd'] for remedy in historical['samples'][-1]['remedies']
+                            for cmd in remedy['commands']))
+        self.assertEqual(original, self.m._path(session_id).read_bytes())
+        self.assertNotIn('remedies', result)
     def test_bad_input_does_not_launch(self):
         with self.assertRaises(ValueError): self.m.start({'interval':1})
         with self.assertRaises(ValueError): self.m.collect({'targets':['https://x.test/?token=secret']})
