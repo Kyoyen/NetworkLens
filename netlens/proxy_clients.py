@@ -56,29 +56,70 @@ _BY_NAME = {
 }
 _SHARED_CORES = {'Clash', 'mihomo', 'sing-box', 'v2ray', 'xray'}
 _SHORT_NAME = re.compile(r'[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff][A-Za-z0-9_\-\u3400-\u4dbf\u4e00-\u9fff]{0,62}\Z')
-_TOKEN_PREFIX = re.compile(r'(?:sk-|gh[pousr]_|github_pat_|xox[abprs]-|(?:AKIA|ASIA)[A-Z0-9]{16}$)', re.I)
+_TOKEN_PREFIX = re.compile(r'(?:sk-|gh[pousr]_|github_pat_|xox[abprs]-|AIza[\w-]{20}|(?:AKIA|ASIA)[A-Z0-9]{16}$)', re.I)
+_OPAQUE_NAME = re.compile(r'(?:[a-zA-Z0-9]{32,}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})')
+_SYSTEM_EXTENSIONS = {
+    'com.initex.proxifier.v3.macos.proxifierextension': 'Proxifier',
+    'proxifierextension': 'Proxifier',
+    'io.tailscale.ipn.macsys.network-extension': 'Tailscale',
+    'com.nssurge.surge-mac.ne': 'Surge',
+    'com.west2online.clashxpro.clashxtun': 'ClashX Pro',
+    'clashxtun': 'ClashX Pro',
+    'ws.stash.app.stashtunnel': 'Stash',
+    'stashtunnel': 'Stash',
+}
+_SYSTEM_EXTENSION_PATH = re.compile(r'/(?P<bundle>[a-z0-9._-]+)\.systemextension/Contents/MacOS/'
+                                    r'(?P<name>[a-z0-9._-]+)\Z', re.I | re.ASCII)
+
+
+def _valid_process_path(value):
+    if not isinstance(value, str) or not value or len(value) > 4096 or not value.isprintable():
+        return False
+    if ('.appex/' in value.casefold() or '://' in value or '/..' in value
+            or re.search(r'''[?=@"'\\]|\s[-/]''', value)):
+        return False
+    return '/' not in value or value.startswith('/')
+
+
+def _system_extension(value):
+    match = _SYSTEM_EXTENSION_PATH.search(value)
+    if not match:
+        return None, ''
+    bundle, name = match.group('bundle', 'name')
+    app = _SYSTEM_EXTENSIONS.get(bundle.casefold())
+    # 扩展的可执行文件可以使用完整 bundle ID 或产品的短名。
+    if app and (name.casefold() == bundle.casefold()
+                or _SYSTEM_EXTENSIONS.get(name.casefold()) == app
+                or _BY_NAME.get(name.casefold()) == app):
+        return app, name
+    return None, ''
+
+
+def identify_system_extension(executable):
+    """识别进程列表中的已知系统网络扩展，仅用于展示。"""
+    return _system_extension(executable)[0] if _valid_process_path(executable) else None
 
 
 def safe_process_name(value):
-    """从 ps 的 comm 或套接字进程名取短名。遇到参数、应用扩展或不明格式返回空串。"""
-    if not isinstance(value, str) or not value or len(value) > 4096 or not value.isprintable():
+    """从 ps 的 comm 或套接字进程名取可显示的名称。"""
+    if not _valid_process_path(value):
         return ''
-    if ('.appex/' in value.casefold() or '://' in value or '/..' in value
-            or re.search(r'''[?=@"'\\]|\s[-/]''', value)):
-        return ''
-    if '/' in value and not value.startswith('/'):
-        return ''
+    if '.systemextension/' in value.casefold():
+        return _system_extension(value)[1]
     name = value.rsplit('/', 1)[-1]
-    if name.casefold() in _BY_NAME:
+    if name.casefold() in _BY_NAME or name.casefold() in _SYSTEM_EXTENSIONS:
         return name
     # 未知监听进程可用短名展示；拒绝复杂文本、地址、令牌前缀和参数。
-    if _SHORT_NAME.fullmatch(name) and any(c.isalpha() for c in name) and not _TOKEN_PREFIX.match(name):
+    if (_SHORT_NAME.fullmatch(name) and any(c.isalpha() for c in name)
+            and not _TOKEN_PREFIX.match(name) and not _OPAQUE_NAME.fullmatch(name)):
         return name
     return ''
 
 
 def identify_client(executable):
     """将可见进程映射为客户端名。独立内核保留自己的名称。"""
+    if isinstance(executable, str) and '.systemextension/' in executable.casefold():
+        return identify_system_extension(executable)
     name = safe_process_name(executable)
     if not name:
         return None

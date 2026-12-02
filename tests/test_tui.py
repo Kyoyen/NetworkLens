@@ -325,6 +325,11 @@ class TUITest(unittest.TestCase):
         sample["proxy_runtime"] = dict(clients=[dict(app="Clash Verge Rev", status="ok", running=True,
             mode="rule", listener_ports=[7897], listener_processes=["verge-mihomo"],
             reason="verge-mihomo 正在监听系统代理端口 7897。", groups=[], connections=[], connection_count=0)])
+        overview = self.text(dict(samples=[sample]))
+        self.assertIn("Clash Verge Rev · 监听端口 7897 · verge-mihomo · 规则模式", overview)
+        sample["proxy_runtime"]["clients"].append(dict(app="custom-proxy-core", status="unsupported",
+            running=True, listener_ports=[3128], listener_processes=["custom-proxy-core"]))
+        self.assertIn("custom-proxy-core · 监听端口 3128", self.text(dict(samples=[sample])))
         self.ui.page = 8
         detail = self.text(dict(samples=[sample]))
         self.assertIn("Clash Verge Rev · 监听端口 7897 · 已读取 · 规则模式", detail)

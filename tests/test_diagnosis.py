@@ -187,6 +187,20 @@ class ConfiguredProxyDiagnosis(unittest.TestCase):
         self.assertTrue(trusted_system_probe(self.data, self.proxy))
         self.assertFalse(trusted_system_probe(self.data, dict(self.proxy, target='https://one.internal.test/')))
 
+    def test_legacy_interface_only_proxy_does_not_mask_a_direct_failure(self):
+        raw = """<dictionary> {
+  __SCOPED__ : <dictionary> {
+    en9 : <dictionary> {
+      HTTPSEnable : 1
+      HTTPSProxy : 127.0.0.1
+      HTTPSPort : 7897
+    }
+  }
+}"""
+        self.data['evidence'] = [dict(id='proxy', status='ok', output=raw)]
+        self.assertFalse(trusted_system_probe(self.data, self.proxy))
+        self.assertEqual(assess(self.data)['level'], 'warn')
+
     def test_system_failures_and_http_limits_survive_successful_direct(self):
         self.data['probes'][0] = sample()['probes'][0]
         for curl, http, category in [(7, 0, 'tcp'), (28, 200, 'body_timeout'), (0, 407, '407'), (0, 503, 'server')]:

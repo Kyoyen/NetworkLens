@@ -148,7 +148,8 @@ def test_service(backend, work, env, timeout):
             code, archive = request('/api/export?format=zip')
             check(code == 200, 'Export failed')
             with zipfile.ZipFile(io.BytesIO(archive)) as z:
-                check(set(z.namelist()) == {'先读我.txt', '求助报告.md', 'report.html', 'evidence.json',
+                check(z.namelist()[0] == '交给AI对话.md', 'First ZIP entry should be 交给AI对话.md')
+                check(set(z.namelist()) == {'交给AI对话.md', '先读我.txt', '求助报告.md', 'report.html', 'evidence.json',
                     '搜索关键词.txt', '问题描述.txt', '交给Agent.md', '分享内容说明.json'}, 'Incomplete export archive')
                 check(z.testzip() is None, 'Corrupt export archive')
                 check(len(json.loads(z.read('evidence.json'))['samples']) == 1, 'Export lost the collected sample')

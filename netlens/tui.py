@@ -241,10 +241,14 @@ class TerminalUI:
                 if assessment.get("snapshot_note"):
                     add(assessment["snapshot_note"] + " 按 6 查看观察结论。")
                 if known:
-                    client = next((c for c in known if c.get("listener_ports")), known[0])
-                    evidence = listener_label(client) or PROXY_MODES.get(client.get("mode"), "已检测到进程")
-                    others = f" · 另有 {len(known) - 1} 项" if len(known) > 1 else ""
-                    add(f"本机代理软件：{client.get('app', '')} · {evidence}{others} · 按 8 查看详情")
+                    shown = [c for c in known if c.get("listener_ports")] or known[:1]
+                    for client in shown:
+                        cores = "、".join(name for name in client.get("listener_processes") or [] if name != client.get("app"))
+                        evidence = " · ".join(filter(None, (listener_label(client), cores, PROXY_MODES.get(client.get("mode"))))) or "已检测到进程"
+                        add(f"本机代理软件：{client.get('app', '')} · {evidence}")
+                    others = len(known) - len(shown)
+                    if others:
+                        add(f"另有 {others} 项运行中，按 8 查看详情。")
                 add(f"最近检查 {clock(sample.get('timestamp'))} · 5 排查详情 · 2 配置与原始信息")
                 add("8 代理模式与实际命中 · 7 搜索与求助 · E 预览导出")
                 add()

@@ -289,6 +289,41 @@ class ShareTests(unittest.TestCase):
         self.assertIn('DomainSuffix', files['搜索关键词.txt'])
         self.assertIn('连接', files['分享内容说明.json'])
 
+    def test_generic_listener_owner_in_ai_and_reports_without_private_process_details(self):
+        from netlens.proxy_runtime import collect_proxy_runtime
+        data = fixture()
+        sample = data['samples'][0]
+        with tempfile.TemporaryDirectory() as home:
+            sample['proxy_runtime'] = collect_proxy_runtime(home, process_apps=['Proxyman'], listener_owners=[
+                {'process': 'custom-proxy-core', 'port': 7897, 'source': 'system'},
+                {'process': 'Proxyman', 'port': 9090, 'source': 'manual'}])
+        sample['evidence'].extend([
+            {'id': 'processes', 'label': '可见进程', 'status': 'ok', 'output': '89427 /Volumes/PrivateWorkspace/custom-proxy-core\n'
+             '89428 /Volumes/PrivateWorkspace/Proxyman\n89429 /bin/misc --key PrivateArgument'},
+            {'id': 'listeners', 'label': '监听地址', 'status': 'ok', 'output': 'p89427\ncPrivateListener\nn127.0.0.1:7897\n'
+             'p89428\ncProxyman\nn[::1]:9090', 'error': "lsof: can't stat /Volumes/PrivateWorkspace"},
+        ])
+        for options in ({}, {'include_raw': True, 'include_domains': True,
+                             'include_connections': True, 'include_proxy_details': True}):
+            with self.subTest(options=options):
+                files = self.archive(data, options)
+                for document in ('交给AI对话.md', '问题描述.txt', '求助报告.md', 'report.html'):
+                    self.assertIn('custom-proxy-core 正在监听系统代理端口 7897', files[document])
+                    self.assertIn('Proxyman 正在监听手动对照代理端口 9090', files[document])
+                    self.assertIn('尚未适配', files[document])
+                shared = json.loads(files['evidence.json'])['samples'][0]
+                client = next(c for c in shared['proxy_runtime']['clients'] if c['app'] == 'custom-proxy-core')
+                self.assertEqual(client['listener_ports'], [7897])
+                self.assertEqual(client['listener_processes'], ['custom-proxy-core'])
+                self.assertFalse(client['connection_summary']['available'])
+                self.assertIn('连接日志', ' '.join(client['manual_steps']))
+                for secret in ('89427', '89428', 'PrivateWorkspace', 'PrivateArgument', 'PrivateListener'):
+                    self.assertNotIn(secret, '\n'.join(files.values()))
+                if options.get('include_raw'):
+                    outputs = {e['id']: e.get('output', '') for e in shared['evidence']}
+                    self.assertIn('custom-proxy-core', outputs['processes'])
+                    self.assertIn(':7897', outputs['listeners'])
+
     def test_proxy_connection_opt_in_preserves_aliases_and_sanitizes(self):
         data = runtime_fixture()
         for domains in (False, True):

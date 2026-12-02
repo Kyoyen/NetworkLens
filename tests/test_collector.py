@@ -1,4 +1,5 @@
 import os
+import json
 import subprocess
 import sys
 import time
@@ -128,12 +129,15 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(result['status'], 'ok')
         self.assertLess(len(result['output']), 200)
 
-    def test_process_filter_ignores_appex_and_keeps_clash_core(self):
+    def test_process_filter_ignores_appex_and_keeps_clash_core_and_system_extension(self):
+        proxifier = 'com.initex.proxifier.v3.macos.ProxifierExtension'
         paths = ['11 /Applications/Stash.app/PlugIns/StashWidgetExtension.appex/StashWidgetExtension',
                  '12 /Applications/Stash.app/PlugIns/StashIntents.appex/StashIntents',
-                 '13 /opt/cores/verge-mihomo', '14 /Applications/Clash Verge.app/Contents/MacOS/clash-verge']
+                 '13 /opt/cores/verge-mihomo', '14 /Applications/Clash Verge.app/Contents/MacOS/clash-verge',
+                 f'15 /Library/SystemExtensions/test/{proxifier}.systemextension/Contents/MacOS/{proxifier}']
         result = run_command(('processes', '进程', [sys.executable, '-c', 'print(' + repr('\n'.join(paths)) + ')']))
         self.assertEqual(result['output'].splitlines(), paths[2:])
+        self.assertEqual(result['_system_extension_apps'], {'Proxifier'})
 
     def test_collect_merges_listeners_without_recording_active_connections(self):
         tcp_table = ('tcp4 0 0 127.0.0.1.7897 *.* LISTEN 0 0 verge-mihomo:3366\n'
@@ -167,6 +171,76 @@ class CollectorTests(unittest.TestCase):
                   'print("netstat: sysctl: Operation not permitted", file=sys.stderr)')
         result = run_command(('netstat_listeners', '系统监听', [sys.executable, '-c', script]))
         self.assertEqual((result['status'], result['output']), ('unknown', '*:9000'))
+
+    def test_collect_matches_configured_sockets_to_their_actual_processes(self):
+        ps = ('2101 /Volumes/PrivateFolder/Proxyman.app/Contents/MacOS/Proxyman\n'
+              '2102 /Volumes/PrivateFolder/Clash Party.app/Contents/MacOS/mihomo\n'
+              '2103 /Applications/Clash Party.app/Contents/MacOS/clash-party\n'
+              '2104 /Applications/Stash.app/PlugIns/Stash.appex/Stash\n')
+        tcp = ('tcp4 0 0 127.0.0.1.7897 *.* LISTEN 0 0 custom-proxy-core:3201\n'
+               'tcp6 0 0 *.7897 *.* LISTEN 0 0 ipv6-only:3202\n'
+               'tcp4 0 0 127.0.0.2.7897 *.* LISTEN 0 0 other-loopback:3203\n'
+               'tcp4 0 0 10.0.0.1.7897 *.* LISTEN 0 0 lan-only:3204\n'
+               'tcp6 0 0 [::1].9999 *.* LISTEN 0 0 mihomo:2102\n'
+               'tcp6 0 0 [::1].9999 *.* LISTEN 0 0 Stash:2104\n'
+               'tcp6 0 0 [::1].9999 [::1].8383 ESTABLISHED 0 0 outgoing:3205\n')
+        def fake_command(args, *, stdout, **kwargs):
+            output = {'/bin/ps': ps, '/usr/sbin/lsof': 'p2102\ncmihomo\ntIPv6\nn[::1]:9999\n',
+                      '/usr/bin/curl': '200\t0.1'}.get(args[0], '')
+            if args[-1] == '--proxy':
+                output = 'HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 7897\n'
+            if args == ['/usr/sbin/netstat', '-anv', '-p', 'tcp']:
+                output = tcp
+            stdout.write(output.encode())
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch('netlens.collector.subprocess.run', side_effect=fake_command), \
+             patch('netlens.proxy_runtime.Path.is_file', return_value=False):
+            sample = collect(['https://example.test/'], extra_proxy='http://[::1]:9999')
+        clients = {entry['app']: entry for entry in sample['proxy_runtime']['clients']}
+        self.assertEqual(set(clients), {'Proxyman', 'custom-proxy-core', 'Clash Party'})
+        self.assertEqual(clients['Clash Party']['listener_processes'], ['mihomo'])
+        self.assertEqual(clients['Clash Party']['listener_ports'], [9999])
+        self.assertIn('手动对照代理端口 9999', clients['Clash Party']['reason'])
+        self.assertIn('系统代理端口 7897', clients['custom-proxy-core']['reason'])
+        self.assertEqual(clients['custom-proxy-core']['status'], 'unsupported')
+        self.assertNotIn('listener_ports', clients['Proxyman'])
+        self.assertEqual(set(sample['fingerprint']['可见代理进程']), set(clients))
+        data = json.dumps(sample, ensure_ascii=False)
+        for private in ('PrivateFolder', '.appex/', '3201', '2102', 'ipv6-only', 'other-loopback',
+                        'lan-only', 'outgoing', '_process_index', '_owners'):
+            self.assertNotIn(private, data)
+
+    def test_legacy_netstat_pid_and_lsof_families_resolve_without_guessing(self):
+        from netlens.collector import _netstat_listeners, _lsof_listeners, _proxy_listener_owners
+        output = (b'Proto Recv-Q Send-Q Local Address Foreign Address (state) rhiwat shiwat pid epid\n'
+                  b'tcp6 0 0 *.9001 *.* LISTEN 100 200 321 999\n'
+                  b'tcp46 0 0 *.9000 *.* LISTEN 100 200 333 888\n'
+                  b'tcp4 0 0 *.9010 *.* LISTEN 321 200\n')
+        _, complete, records = _netstat_listeners(output.splitlines())
+        self.assertTrue(complete)
+        sockets = _lsof_listeners('p444\nccustom-core\ntIPv4\nn*:9000\n')
+        processes = {'321': ('legacy-core', None), '333': ('dual-stack', None)}
+        owners = _proxy_listener_owners([*records, *sockets], processes,
+                                         ['http://[::1]:9001', 'http://127.0.0.1:9000',
+                                          'http://127.0.0.1:9010'], 'http://[::1]:9000')
+        self.assertEqual({(o['process'], o['port'], o['source']) for o in owners},
+                         {('legacy-core', 9001, 'system'), ('custom-core', 9000, 'system'),
+                          ('dual-stack', 9000, 'system'), ('dual-stack', 9000, 'manual')})
+
+    def test_netstat_uses_owner_column_and_lsof_discards_incomplete_process_records(self):
+        from netlens.collector import _lsof_listeners, _netstat_listeners
+        for label in ('process:pid', 'process', 'pid'):
+            text = (f'Proto Recv-Q Send-Q Local Address Foreign Address (state) {label} effective:pid\n'
+                    'tcp4 0 0 *.8080 *.* LISTEN - delegated:123\n'
+                    'tcp4 0 0 *.8081 *.* LISTEN Quantumult X:432 delegated:123\n')
+            _, _, owners = _netstat_listeners(text.encode().splitlines())
+            self.assertEqual(owners, {('*:8081', 'tcp4', 'Quantumult X', '432')})
+        old = (b'Proto Recv-Q Send-Q Local Address Foreign Address (state) pid effective:pid\n'
+               b'tcp4 0 0 *.8080 *.* LISTEN 222 delegated:123\n')
+        self.assertEqual(_netstat_listeners(old.splitlines())[2], {('*:8080', 'tcp4', '', '222')})
+        self.assertEqual(list(_lsof_listeners('cother-program\ntIPv4\nn*:8080\np222\ncactual\nn*:8888')),
+                         [('*:8080', 'tcp4', '', ''), ('*:8888', '', 'actual', '222')])
 
     def test_manual_proxy_mismatch_is_visible_in_sample_and_ai_report(self):
         from netlens.report import share_preview

@@ -350,6 +350,31 @@ class LocalControllerTests(unittest.TestCase):
 
 
 class ClientRecognitionTests(unittest.TestCase):
+    def test_system_extensions_are_reported_without_duplicate_clients(self):
+        proxifier = 'com.initex.proxifier.v3.macos.ProxifierExtension'
+        tailscale = 'io.tailscale.ipn.macsys.network-extension'
+        paths = '\n'.join((
+            f'/Library/SystemExtensions/test/{proxifier}.systemextension/Contents/MacOS/{proxifier}',
+            '/Applications/Proxifier.app/Contents/MacOS/Proxifier',
+            f'/Library/SystemExtensions/test/{tailscale}.systemextension/Contents/MacOS/{tailscale}',
+            '/Applications/Stash.app/PlugIns/StashIntents.appex/Contents/MacOS/StashTunnel',
+        ))
+        with tempfile.TemporaryDirectory() as directory, \
+             patch('netlens.proxy_runtime.process_output', return_value=paths) as ps:
+            clients = collect_proxy_runtime(directory)['clients']
+            self.assertEqual([client['app'] for client in clients], ['Proxifier', 'Tailscale'])
+            for client in clients:
+                self.assertTrue(client['running'])
+                self.assertTrue(client['system_extension'])
+                self.assertEqual(client['status'], 'unsupported')
+                self.assertIn('已检测到系统网络扩展', client['reason'])
+                self.assertNotIn('/Library/SystemExtensions', str(client))
+            ps.reset_mock()
+            client, = collect_proxy_runtime(directory, process_apps={'Proxifier'},
+                                            system_extension_apps={'Proxifier'})['clients']
+            self.assertIn('已检测到系统网络扩展', client['reason'])
+            ps.assert_not_called()
+
     def test_merge_gui_core_and_bindings_without_dispatching_other_control_apis(self):
         with tempfile.TemporaryDirectory() as directory, \
              patch('netlens.proxy_runtime.verify_owner') as verify, \

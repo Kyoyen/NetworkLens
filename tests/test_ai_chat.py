@@ -88,6 +88,14 @@ class AiChatReportTest(unittest.TestCase):
         self.assertRegex(preview['ai_chat_text'], re.escape(cmd) + r'[^\n]*需要管理员')
         self.assertIn(clean['remedies'][0]['undo'], preview['ai_chat_text'])
 
+    def test_redacted_remedy_command_is_not_emitted_as_runnable_code(self):
+        clean, preview, _ = _prepare_share({'samples': [sample(code=6)]}, {'include_domains': True})
+        md = preview['ai_chat_text']
+        self.assertIn('命令参考（含脱敏代号', md)
+        self.assertNotIn('命令：`networksetup -setdnsservers Wi-Fi [公网IP-', md)
+        self.assertIn('禁止放入脱敏代号', md)
+        self.assertIn('适用 / 需确认 / 不适用', md)
+
     def test_manager_ai_export_requires_both_review_fields_and_freezes_content(self):
         with tempfile.TemporaryDirectory() as folder:
             manager = Manager(folder, collector=lambda **kwargs: sample())

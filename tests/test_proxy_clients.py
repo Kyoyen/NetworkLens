@@ -1,6 +1,6 @@
 import unittest
 
-from netlens.proxy_clients import CLIENT_NAMES, identify_client, safe_process_name
+from netlens.proxy_clients import CLIENT_NAMES, identify_client, identify_system_extension, safe_process_name
 
 
 class ProxyClientsTest(unittest.TestCase):
@@ -51,6 +51,28 @@ class ProxyClientsTest(unittest.TestCase):
                 self.assertIsNone(identify_client(path))
         self.assertEqual(safe_process_name(paths[0]), '')
 
+    def test_network_system_extension_executables(self):
+        for bundle, app in {
+            'com.initex.proxifier.v3.macos.ProxifierExtension': 'Proxifier',
+            'ProxifierExtension': 'Proxifier',
+            'io.tailscale.ipn.macsys.network-extension': 'Tailscale',
+            'com.nssurge.surge-mac.ne': 'Surge',
+            'ClashXTun': 'ClashX Pro',
+            'ws.stash.app.StashTunnel': 'Stash',
+        }.items():
+            with self.subTest(bundle=bundle):
+                folder = f'/Library/SystemExtensions/test-id/{bundle}'
+                executable = f'{folder}.systemextension/Contents/MacOS/{bundle}'
+                self.assertEqual(identify_system_extension(executable), app)
+                self.assertEqual(identify_client(executable), app)
+                self.assertEqual(safe_process_name(executable), bundle)
+                for path in (f'{folder}.appex/Contents/MacOS/{bundle}',
+                             f'{folder}.systemextension/Contents/MacOS/unrelated',
+                             f'{folder}.systemextension/Contents/Resources/{bundle}', bundle):
+                    self.assertIsNone(identify_system_extension(path))
+                self.assertIsNone(identify_client(f'{folder}.appex/Contents/MacOS/{bundle}'))
+        self.assertIsNone(identify_client('/opt/Unrelated.systemextension/Contents/MacOS/Stash'))
+
     def test_generic_names_and_unshareable_input(self):
         self.assertEqual(safe_process_name('/Users/Private Person/Tools/custom-proxy-core'), 'custom-proxy-core')
         for name in ('3proxy', '本机代理核心', '代理助手-2'):
@@ -60,7 +82,8 @@ class ProxyClientsTest(unittest.TestCase):
         for value in ('', None, 3200, '\x1b[31mcustom-proxy', '/Users/name/../Stash',
                       '/opt/bin/utility --config /Users/name/private', 'program /secret/key',
                       'program --secret=veryprivate', 'name:pid', 'https://private.example',
-                      'account@company', 'sk-private-token', 'gho_private', '1234', 'A' * 150, 'core\nStash'):
+                      'account@company', 'sk-private-token', 'gho_private', 'AIza' + 'x' * 35,
+                      'a1234567-1234-1234-abcd-0123456789ab', '1234', 'A' * 40, 'A' * 150, 'core\nStash'):
             with self.subTest(value=value):
                 self.assertEqual(safe_process_name(value), '')
                 self.assertIsNone(identify_client(value))

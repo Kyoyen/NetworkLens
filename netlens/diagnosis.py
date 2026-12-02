@@ -189,10 +189,11 @@ def trusted_system_probe(sample, probe):
     config = next((e for e in sample.get('evidence') or [] if e.get('id') == 'proxy'), None)
     if config is not None and config.get('status') != 'ok':
         return False
-    if config and (not isinstance(fields, dict) or not fields or isinstance(fields.get('ExceptionsList'), str)):
-        raw = config.get('output')
-        if isinstance(raw, str) and raw:
-            fields = parse_proxy(raw)
+    raw = config.get('output') if config else None
+    if isinstance(raw, str) and raw.strip() and (raw.lstrip().startswith('<dictionary> {')
+            or not isinstance(fields, dict) or not fields or isinstance(fields.get('ExceptionsList'), str)):
+        # 旧记录可能把某个接口专用的代理项平铺到了全局指纹中。
+        fields = parse_proxy(raw)
     expected = system_proxy_for_target(fields, probe.get('target', ''))
     if not expected:
         return False

@@ -195,13 +195,13 @@ assert.equal(sandbox.probeRouteLabel(directFailed,pair),'未指定代理（对�
 assert.equal(sandbox.probeRouteLabel(proxyOK,pair),'系统代理');
 assert.match(sandbox.probeOutcome(directFailed),/TLS/);
 assert.equal(sandbox.targetResult(pair).level,'ok');
-assert.equal(sandbox.probeTone({...proxyOK,status:'warn',returncode:28}),'warn');
+assert.equal(sandbox.probeTone({...proxyOK,status:'warn',returncode:28}),'error');
 assert.equal(sandbox.probeTone(directFailed),'error');
 assert.match(sandbox.targetResult(pair).label,/系统代理.*HTTP 200/);
-assert.equal(sandbox.targetResult([directFailed,{...proxyOK,target:'https://other.test/'}]).level,'warn');
+assert.equal(sandbox.targetResult([directFailed,{...proxyOK,target:'https://other.test/'}]).level,'error');
 assert.equal(sandbox.targetResult([{...directFailed,http_code:200,status:'ok'},{...proxyOK,http_code:0,returncode:7,status:'error'}]).level,'error');
 const manual={...proxyOK,system_proxy_for_target:false,proxy_source:'manual'};
-assert.equal(sandbox.targetResult([directFailed,manual]).level,'warn');
+assert.equal(sandbox.targetResult([directFailed,manual]).level,'error');
 assert.equal(sandbox.probeRouteLabel(manual,[directFailed,manual]),'手动对照代理');
 assert.equal(sandbox.probeRouteLabel(directFailed,[directFailed,manual]),'未指定代理');
 assert.match(kpis[2].title,/HTTP 7890 · HTTPS 7890 · SOCKS 1080/);
@@ -211,9 +211,13 @@ const ownerKpi=sandbox.systemKpis({proxy_runtime:{clients:[{app:'Tailscale',runn
 assert.equal(ownerKpi.value,'custom-proxy-core');
 assert.equal(ownerKpi.note,'监听端口 7897、1080 · 另有 1 项');
 assert.equal(sandbox.systemKpis({proxy_runtime:{clients:[{app:'Surge',running:true,status:'unsupported'}]}})[3].note,'已检测到进程');
+assert.equal(sandbox.systemKpis({proxy_runtime:{clients:[{app:'Proxifier',running:true,status:'unsupported',system_extension:true}]}})[3].note,'已检测到系统网络扩展');
 const appAndCore={app:'Clash Verge Rev',status:'ok',running:true,mode:'rule',listener_ports:[7897],
  listener_processes:['verge-mihomo'],reason:'verge-mihomo 正在监听系统代理端口 7897。'};
 const knownKpi=sandbox.systemKpis({proxy_runtime:{clients:[appAndCore]}})[3];
+assert.equal(knownKpi.note,'监听端口 7897 · verge-mihomo · 规则模式');
+const bothOwners=sandbox.systemKpis({proxy_runtime:{clients:[appAndCore,{...customOwner,listener_ports:[3128]}]}})[3];
+assert.match(bothOwners.note,/verge-mihomo.*custom-proxy-core · 监听端口 3128/);
 assert.match(knownKpi.title,/Clash Verge Rev · verge-mihomo · 监听端口 7897 · 规则模式/);
 sandbox.$('runtime-kind').value='overview';
 sandbox.renderProxyRuntime({clients:[appAndCore]});
@@ -233,31 +237,118 @@ for(const status of ['ok','warn','error','unknown']){
 assert.deepEqual(JSON.parse(JSON.stringify(sandbox.probeTimings({dns_ms:0,connect_ms:10.8,tls_ms:null,ttfb_ms:57}))),[
  ['DNS',0],['TCP',11],['TLS',null],['首字节',57],
 ]);
-const probeRows=['ok','error'].map((status,index)=>({
- dataset:{probeStatus:status},nextElementSibling:{},querySelector:()=>({getAttribute:()=>String(index===0)}),
-}));
-const emptyProbeRow={firstElementChild:{}},probeCount={};
-const filterButtons=['all','ok','attention'].map(probeFilter=>({dataset:{probeFilter},setAttribute(key,value){this[key]=value;}}));
-const filterSandbox={probeFilter:'attention',document:{querySelectorAll:()=>filterButtons},$:id=>id==='probes'?{
- querySelectorAll:()=>probeRows,querySelector:()=>emptyProbeRow,
-}:probeCount};
-vm.createContext(filterSandbox);
-vm.runInContext(section('  function probeMatches(', '  function renderProbes('),filterSandbox);
-filterSandbox.applyProbeFilter();
-assert.equal(probeCount.textContent,'1 / 2 项');
-assert.equal(probeRows[0].hidden,true);
-assert.equal(probeRows[0].nextElementSibling.hidden,true);
-assert.equal(probeRows[1].hidden,false);
-assert.equal(filterButtons[2]['aria-pressed'],'true');
-filterSandbox.probeFilter='all';
-filterSandbox.applyProbeFilter();
-assert.equal(probeRows[0].nextElementSibling.hidden,false);
-assert.equal(probeRows[1].nextElementSibling.hidden,true);
-probeRows.splice(1,1);
-filterSandbox.probeFilter='attention';
-filterSandbox.applyProbeFilter();
-assert.equal(emptyProbeRow.hidden,false);
-assert.match(emptyProbeRow.firstElementChild.textContent,/没有符合当前筛选/);
+{
+ const textOf=node=>node.textContent+node.children.map(textOf).join('');
+ const hasClass=(node,cls)=>node.cls.split(' ').includes(cls);
+ function el(tag,cls='',textContent=''){
+  const attrs=new Map();
+  return {
+   tag,cls,textContent,children:[],dataset:{},style:{props:new Map(),setProperty(name,value){this.props.set(name,value);}},
+   append(...children){
+    for(const child of children){
+     if(this.children.length)this.children.at(-1).nextElementSibling=child;
+     this.children.push(child);
+    }
+   },
+   replaceChildren(...children){this.children=[];this.append(...children);},
+   get childElementCount(){return this.children.length;},
+   get firstElementChild(){return this.children[0];},
+   setAttribute:(name,value)=>attrs.set(name,value),getAttribute:name=>attrs.get(name),
+   querySelectorAll(selector){
+    const matches=node=>selector==='[data-probe-status]'?'probeStatus' in node.dataset:
+     selector==='[aria-controls]'?node.getAttribute('aria-controls')!==undefined:hasClass(node,selector.slice(1));
+    return this.children.flatMap(child=>[...(matches(child)?[child]:[]),...child.querySelectorAll(selector)]);
+   },
+   querySelector(selector){return this.querySelectorAll(selector)[0];},
+   addEventListener(event,fn){this[event]=fn;},
+  };
+ }
+ const probeTable=el('tbody'),probeCount=el('span'),filterButtons=['all','ok','attention'].map(probeFilter=>{
+  const button=el('button');button.dataset.probeFilter=probeFilter;return button;
+ });
+ const requests=[],evidenceRequests=[],clipboard=[];
+ const example={...proxyOK,proxy_source:'system',system_proxy_for_target:undefined,latency_ms:143,remote_ip:'127.0.0.1',
+  dns_ms:1,connect_ms:2,tls_ms:53,ttfb_ms:90,proxy_address:'http://127.0.0.1:7897'};
+ const targets=['www.baidu.com','www.apple.com','github.com','www.google.com','chatgpt.com'].map(host=>`https://${host}/`);
+ const direct=targets.map((target,i)=>i<3?{...directFailed,target,status:'ok',http_code:200,returncode:0,latency_ms:96}:
+  {...directFailed,target,status:i===3?'timeout':'error',returncode:i===3?undefined:35,
+   latency_ms:6000,dns_ms:12,connect_ms:26,tls_ms:null,ttfb_ms:null,remote_ip:'192.0.2.7'});
+ const proxied=targets.map(target=>({...example,target}));
+ const current={evidence:[{id:`probe_no_explicit_proxy_${targets[3]}`,returncode:28,error:'curl: (28) timed out'}]};
+ const test={URL,el,icon:()=>el('svg'),list:sandbox.list,state:{},pending:false,prefsInitialized:true,
+  statusLevel:sandbox.statusLevel,probeFilter:'all',targetHosts:values=>values.map(target=>new URL(target).host),
+  $:id=>id==='probes'?probeTable:probeCount,sample:()=>current,
+  recheckTarget:target=>requests.push(target),openEvidence:query=>evidenceRequests.push(query),
+  safeProbeText:sandbox.safeProbeText,copyToolText:text=>clipboard.push(text),
+  document:{createTextNode:text=>el('#text','',text),querySelectorAll:()=>filterButtons}};
+ vm.runInNewContext(section('  function websiteLink(', '  function renderHeroTargets(')+
+  section('  function isFakeIP(', '  function runtimeMatches('),test);
+ test.renderProbes([...direct,...proxied]);
+ const rows=probeTable.querySelectorAll('.probe-main-row');
+ assert.equal(rows.length,5);
+ assert.equal(probeCount.textContent,'5 个网址（10 项测试）');
+ assert(rows.every(row=>hasClass(row,'ok')&&row.dataset.probeStatus==='ok'));
+ assert(rows.every(row=>textOf(row.querySelector('.result-text'))==='HTTP 200 · 下载完成'));
+ assert.equal(textOf(rows[0].querySelector('.probe-comparison')),'直连对照：HTTP 200 · 96 ms');
+ for(const [row,code] of [[rows[3],28],[rows[4],35]]){
+  assert.equal(textOf(row.querySelector('.probe-comparison')),'直连对照：不可达（依赖代理）');
+  assert.match(row.querySelector('.probe-comparison').title,new RegExp(`curl ${code}`));
+  assert(!hasClass(row.querySelector('.probe-comparison'),'error'));
+  assert.equal(row.querySelectorAll('.latency-bar').length,1);
+  assert.equal(textOf(row.querySelector('.latency')),'143 ms');
+  assert.equal(row.querySelector('.latency-bar').children[0].style.props.get('--ratio'),'1');
+  assert.doesNotMatch(textOf(row),/curl 28|curl 35|请求超时/);
+ }
+ const google=rows[3],details=google.nextElementSibling,detailButton=google.querySelector('[aria-controls]');
+ assert.equal(details.hidden,true);
+ detailButton.click();
+ assert.equal(details.hidden,false);
+ assert.equal(detailButton.getAttribute('aria-expanded'),'true');
+ const paths=details.querySelectorAll('.probe-path-detail');
+ assert.equal(paths.length,2);
+ assert.match(textOf(paths[0]),/系统代理.*DNS1 ms.*TCP2 ms.*TLS53 ms.*首字节90 ms.*HTTP 200.*127\.0\.0\.1.*143 ms.*curl 0/);
+ assert.match(textOf(paths[1]),/未指定代理（对照）.*DNS12 ms.*TCP26 ms.*192\.0\.2\.7.*6000 ms.*curl 28.*curl: \(28\)/);
+ paths[1].querySelector('.text-button').click();
+ assert.deepEqual(evidenceRequests,[`probe_no_explicit_proxy_${targets[3]}`]);
+ paths[1].querySelector('.secondary-button').click();
+ assert.match(clipboard[0],/curl 28/);
+ assert.doesNotMatch(clipboard[0],/google\.com|192\.0\.2\.7/);
+ google.querySelector('.probe-tool-group').children[1].click();
+ assert.deepEqual(requests,[targets[3]]);
+
+ test.probeFilter='attention';
+ test.applyProbeFilter();
+ assert.equal(probeCount.textContent,'0 / 5 个网址');
+ assert(rows.every(row=>row.hidden));
+ assert.equal(details.hidden,true);
+ assert.equal(filterButtons[2].getAttribute('aria-pressed'),'true');
+ assert.match(textOf(probeTable.querySelector('.probe-empty-row')),/没有符合当前筛选/);
+ test.probeFilter='ok';
+ test.applyProbeFilter();
+ assert.equal(probeCount.textContent,'5 / 5 个网址');
+ assert(rows.every(row=>!row.hidden));
+ assert.equal(details.hidden,false);
+
+ test.probeFilter='attention';
+ const httpFailure={...proxied[0],http_code:503,status:'warn',latency_ms:300};
+ test.renderProbes([...direct,...proxied.slice(1),httpFailure]);
+ const [failed,...passed]=probeTable.querySelectorAll('.probe-main-row');
+ assert(hasClass(failed,'error'));
+ assert.equal(failed.hidden,false);
+ assert.match(textOf(failed.querySelector('.result-text')),/HTTP 503/);
+ assert(passed.every(row=>row.hidden));
+ assert.equal(probeCount.textContent,'1 / 5 个网址');
+
+ test.probeFilter='all';
+ test.renderProbes([direct[4]]);
+ assert.equal(probeCount.textContent,'1 个网址');
+ assert(hasClass(probeTable.querySelector('.probe-main-row'),'error'));
+ test.renderProbes([direct[4],{...proxied[4],proxy_source:'manual',system_proxy_for_target:true}]);
+ const manualRow=probeTable.querySelector('.probe-main-row');
+ assert.equal(probeCount.textContent,'1 个网址（2 项测试）');
+ assert(hasClass(manualRow,'error'));
+ assert.match(textOf(manualRow),/TLS 连接失败.*手动对照代理：HTTP 200/);
+}
 
 const safe=sandbox.safeProbeText({target:'https://private.example/',remote_ip:'10.0.0.1',detail:'secret=very-private',http_code:403,returncode:28,dns_ms:12,ttfb_ms:30,latency_ms:120,route:'explicit_proxy'});
 assert.match(safe,/HTTP 403/);assert.match(safe,/curl 28/);assert.match(safe,/首字节 30ms/);assert(!/private|10\.0\.0\.1|secret/.test(safe));
@@ -396,7 +487,7 @@ async function testRestoreAutomaticProxy(){
 }
 
 Promise.all([testSingleSiteRecheck(),testRestoreAutomaticProxy()]).then(()=>{
- console.log(`Web checks passed: atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation and restoration, credential blocking, evidence filtering, sharing review gates and proxy option, stale preview rejection, inactive and unknown proxy rendering, single-site recheck, Fake-IP and system proxy detection, controlled clipboard fields, sample comparison, evidence categories, active record protection, DOM IDs, target entry and limits, system KPI values and fallbacks, probe filters and cumulative timing.`);
+ console.log(`Web checks passed: atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation and restoration, credential blocking, evidence filtering, sharing review gates and proxy option, stale preview rejection, inactive and unknown proxy rendering, single-site recheck, Fake-IP and system proxy detection, controlled clipboard fields, sample comparison, evidence categories, active record protection, DOM IDs, target entry and limits, system KPI values and fallbacks, grouped probe rendering, filters, route detail and cumulative timing.`);
 }).catch(err=>{
  console.error(err);
  process.exitCode=1;

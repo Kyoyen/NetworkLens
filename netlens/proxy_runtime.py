@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from .proxy_clients import CLIENT_NAMES, identify_client, safe_process_name
+from .proxy_clients import CLIENT_NAMES, identify_client, identify_system_extension, safe_process_name
 
 LIMIT = 2 * 1024 * 1024
 CLASH_INSTALL_ROOTS = (
@@ -364,15 +364,19 @@ def stash_snapshot(stash):
         return client_status('Stash', 'unknown', '未能确认 Stash 的本机 9090 控制端口或读取其认证偏好。')
 
 
-def collect_proxy_runtime(home=None, *, listener_owners=(), process_apps=None):
+def collect_proxy_runtime(home=None, *, listener_owners=(), process_apps=None,
+                          system_extension_apps=()):
     home = Path(home or Path.home())
+    extensions = set(system_extension_apps).intersection(CLIENT_NAMES)
     if process_apps is None:
         output = process_output(['/bin/ps', '-axo', 'comm='])
-        process_apps = {identify_client(path.strip()) for path in output.splitlines()}
+        paths = [path.strip() for path in output.splitlines()]
+        process_apps = {identify_client(path) for path in paths}
+        extensions.update(filter(None, map(identify_system_extension, paths)))
         process_list_read = bool(output.strip())
     else:
         process_list_read = True
-    active = CLIENT_NAMES.intersection(process_apps)
+    active = CLIENT_NAMES.intersection(process_apps) | extensions
     bindings = {}
     for owner in listener_owners:
         process = safe_process_name(owner.get('process'))
@@ -407,6 +411,9 @@ def collect_proxy_runtime(home=None, *, listener_owners=(), process_apps=None):
             client = client_status(app, status, reason, running=False)
         else:
             continue
+        if app in extensions:
+            client['system_extension'] = True
+            client['reason'] = '已检测到系统网络扩展。' + client.get('reason', '')
         if listeners:
             client['listener_ports'] = sorted({port for port, _, _ in listeners})
             client['listener_processes'] = sorted({process for _, _, process in listeners})

@@ -371,35 +371,59 @@
     try{const url=new URL(target);if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.search||url.hash)return null;const a=el('a',cls,label||url.host);a.href=url.href;a.target='_blank';a.rel='noopener noreferrer';a.title=`在浏览器打开 ${url.host}`;return a;}catch(_){return null;}
   }
   function probeOutcome(p,current){
-    const code=Number.isFinite(p.returncode)?p.returncode:list(current?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`)?.returncode,http=Number(p.http_code)||0;
+    const code=probeReturnCode(p,current),http=Number(p.http_code)||0;
     if(!http)return ({5:'代理域名解析失败',6:'DNS 解析失败',7:'TCP 连接失败',28:'6 秒内未收到 HTTP 响应',35:'TLS 连接失败',60:'TLS 证书校验失败',97:'代理连接失败',52:'未收到 HTTP 响应',56:'网络连接中断'}[code]||'未取得 HTTP 状态码');
     if(http===401)return 'HTTP 401 · 需要登录';if(http===403)return 'HTTP 403 · 拒绝访问';if(http===407)return 'HTTP 407 · 代理要求认证';if(http===429)return 'HTTP 429 · 请求次数过多';if(http>=500)return `HTTP ${http} · 服务器错误`;if(http>=400)return `HTTP ${http} · 请求失败`;
     if(code===28)return `HTTP ${http} · 下载超时`;if(code===63)return `HTTP ${http} · 达到 1 MiB 限额`;if(code!=null&&code!==0)return `HTTP ${http} · 下载中断`;if(http>=300)return `HTTP ${http} · 网页跳转`;if(code==null)return `HTTP ${http} · 下载状态未记录`;return `HTTP ${http} · 下载完成`;
   }
-  function probeTone(probe){
-    return probe.status==='timeout'?'error':statusLevel(probe.status);
+  function probeTone(probe,current){
+    const code=probeReturnCode(probe,current);
+    if(probe.status==='timeout'||Number(probe.http_code)>=400||(Number.isInteger(code)&&code>0&&code!==63))return 'error';
+    return statusLevel(probe.status);
+  }
+  function probeEvidence(probe,current){
+    return list(current?.evidence).find(e=>e.id===`probe_${probe.route}_${probe.target}`);
+  }
+  function probeReturnCode(probe,current){
+    return Number.isFinite(probe.returncode)?probe.returncode:probeEvidence(probe,current)?.returncode;
+  }
+  function isSystemProxyProbe(probe){
+    return probe.route==='explicit_proxy'&&(probe.proxy_source==='system'||
+      (probe.proxy_source==null&&probe.system_proxy_for_target===true));
   }
   function systemProxyForTarget(probes,target){
-    return probes.find(p=>p.target===target&&p.route==='explicit_proxy'&&p.system_proxy_for_target===true);
+    return probes.find(p=>p.target===target&&isSystemProxyProbe(p));
   }
   function probeRouteLabel(probe,probes){
     if(probe.route==='no_explicit_proxy'){
       return systemProxyForTarget(probes,probe.target)?'未指定代理（对照）':'未指定代理';
     }
-    if(probe.system_proxy_for_target===true)return '系统代理';
+    if(isSystemProxyProbe(probe))return '系统代理';
     return probe.proxy_source==='manual'?'手动对照代理':'指定本机代理';
   }
+  function groupProbes(items){
+    const groups=new Map();
+    for(const p of list(items)){
+      if(!groups.has(p.target))groups.set(p.target,[]);
+      groups.get(p.target).push(p);
+    }
+    return groups;
+  }
+  function primaryProbe(probes,current){
+    const severity={ok:0,unknown:1,warn:2,error:3};
+    return systemProxyForTarget(probes,probes[0].target)||probes.reduce((primary,p)=>
+      severity[probeTone(p,current)]>severity[probeTone(primary,current)]?p:primary);
+  }
   function targetResult(probes,current){
-    const primary=systemProxyForTarget(probes,probes[0].target);
-    if(primary)return {label:`系统代理 · ${probeOutcome(primary,current)}`,level:probeTone(primary)};
+    const primary=primaryProbe(probes,current);
     const labels=[...new Set(probes.map(p=>probeOutcome(p,current)))];
-    return {label:labels.length>1?'两条路径的结果不同':labels[0],
-      level:probes.every(p=>p.status==='ok')?'ok':probes.every(p=>!p.http_code)?'error':'warn'};
+    const label=isSystemProxyProbe(primary)?`系统代理 · ${probeOutcome(primary,current)}`:
+      labels.length>1?'两条路径的结果不同':labels[0];
+    return {label,level:probeTone(primary,current)};
   }
   function renderHeroTargets(current){
     const root=$('hero-targets');root.replaceChildren();root.classList.toggle('hidden',!current);if(!current)return;
-    const groups=new Map();list(current.probes).forEach(p=>{if(!groups.has(p.target))groups.set(p.target,[]);groups.get(p.target).push(p);});
-    groups.forEach((probes,target)=>{
+    groupProbes(current.probes).forEach((probes,target)=>{
       const {label,level}=targetResult(probes,current),host=targetHosts([target])[0],link=websiteLink(target,undefined,`hero-target ${level}`);
       if(!link)return;
       link.replaceChildren(el('span','target-status-dot'),el('strong','',host),el('span','target-status-text',label),el('span','external-arrow','↗'));
@@ -489,7 +513,18 @@
     const hasManual=['software','mode','node','rule'].some(key=>manual?.[key]);
     const app=client?.app||(hasManual?(manual?.software||'手动补充'):(hasLegacyApp?legacyApp.split('、')[0]:''));
     let appNote='运行状态未确认';
-    if(client)appNote=listenerLabel(client)||(client.mode?runtimeMode(client.mode).split(' · ')[0]:'已检测到进程');
+    if(client){
+      const owners=running.filter(c=>list(c.listener_ports).length);
+      const others=running.length-Math.max(1,owners.length);
+      appNote=owners.length?owners.map((c,i)=>[
+        i?c.app:'',listenerLabel(c),...list(c.listener_processes).filter(name=>name!==c.app),
+        c.mode&&runtimeMode(c.mode).split(' · ')[0]
+      ].filter(Boolean).join(' · ')).join(' / '):[
+        client.system_extension?'已检测到系统网络扩展':'',
+        client.mode?runtimeMode(client.mode).split(' · ')[0]:''
+      ].filter(Boolean).join(' · ')||'已检测到进程';
+      if(others)appNote+=` · 另有 ${others} 项`;
+    }
     else if(hasManual)appNote=[manual?.software?'手动补充':'',manualMode,hasLegacyApp?`检测到 ${legacyApp.split('、')[0]}`:''].filter(Boolean).join(' · ')||'手动补充';
     else if(hasLegacyApp)appNote='检测到进程';
     else if(!clients.active.length&&clients.inactive.length)appNote=`${clients.inactive.length} 个软件未运行`;
@@ -511,7 +546,7 @@
       {label:'默认接口',value:iface||'未取得',note:route.gateway?`网关 ${route.gateway}`:'默认网络路由',tone:iface?'ok':'unknown',mono:true},
       {label:'DNS 服务器',value:hasDns?firstServer:'未取得',note:dnsNote,title:hasDns?servers.join(' · '):'',tone:hasDns?'ok':'unknown',mono:hasDns},
       {label:'系统代理',value:ports.length?`端口 ${ports.join('、')}`:proxyEnabled?'已启用':proxyOff?'未启用':'未取得',note:proxyNote,title:[...proxyDetails,...(pac?['PAC']:[])].join(' · ')||proxyFact,tone:proxyEnabled?(pac?'warn':'ok'):'unknown'},
-      {label:'本机代理软件',value:app||(client?'已运行':hasManual?'手动补充':!clients.active.length&&clients.inactive.length?'未运行':'未确认'),note:running.length>1?`${appNote} · 另有 ${running.length-1} 项`:appNote,title:running.map(c=>[c.app,list(c.listener_processes).filter(name=>name!==c.app).join('、'),listenerLabel(c),c.mode&&runtimeMode(c.mode)].filter(Boolean).join(' · ')).join(' / ')||app,tone:client?'ok':hasManual||hasLegacyApp?'warn':'unknown'},
+      {label:'本机代理软件',value:app||(client?'已运行':hasManual?'手动补充':!clients.active.length&&clients.inactive.length?'未运行':'未确认'),note:appNote,title:running.map(c=>[c.app,list(c.listener_processes).filter(name=>name!==c.app).join('、'),listenerLabel(c),c.mode&&runtimeMode(c.mode)].filter(Boolean).join(' · ')).join(' / ')||app,tone:client?'ok':hasManual||hasLegacyApp?'warn':'unknown'},
       {label:'VPN / TUN',value:vpn,note:vpnNote,title:connected.join(' · '),tone:connected.length||tunnelRoute?'ok':tunnels.length?'warn':'unknown'},
     ];
   }
@@ -546,32 +581,81 @@
       if(visible)shown++;
     }
     document.querySelectorAll('[data-probe-filter]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.probeFilter===probeFilter)));
-    $('probe-count').textContent=probeFilter==='all'?`${rows.length} 项测试`:`${shown} / ${rows.length} 项`;
+    const tests=rows.reduce((count,row)=>count+Number(row.dataset.probeTestCount),0);
+    $('probe-count').textContent=probeFilter==='all'?
+      `${rows.length} 个网址${tests>rows.length?`（${tests} 项测试）`:''}`:`${shown} / ${rows.length} 个网址`;
     const emptyRow=$('probes').querySelector('.probe-empty-row');
     emptyRow.hidden=shown>0;
     emptyRow.firstElementChild.textContent=rows.length?'没有符合当前筛选的结果。':'尚无测试结果';
   }
+  function probeElapsed(probe){
+    return Number.isFinite(probe.latency_ms)&&probe.latency_ms>=0?`${Math.round(probe.latency_ms)} ms`:'—';
+  }
+  function probeComparison(probe,primary,group,current){
+    const direct=probe.route==='no_explicit_proxy';
+    const label=direct?'直连对照':probeRouteLabel(probe,group);
+    const code=probeReturnCode(probe,current),outcome=probeOutcome(probe,current);
+    const tone=probeTone(probe,current),elapsed=probeElapsed(probe);
+    const dependsOnProxy=direct&&isSystemProxyProbe(primary)&&probeTone(primary,current)==='ok'&&
+      !Number(probe.http_code)&&tone==='error';
+    const status=tone==='ok'&&Number(probe.http_code)?
+      [`HTTP ${probe.http_code}`,elapsed==='—'?'':elapsed].filter(Boolean).join(' · '):outcome;
+    const summary=el('span','probe-comparison',`${label}：${dependsOnProxy?'不可达（依赖代理）':status}`);
+    summary.title=[outcome,Number.isInteger(code)&&code>0?`curl ${code}`:''].filter(Boolean).join(' · ');
+    return summary;
+  }
+  function renderProbePath(p,group,current){
+    const source=probeEvidence(p,current),code=probeReturnCode(p,current),outcome=probeOutcome(p,current);
+    const routeLabel=probeRouteLabel(p,group);
+    const noExplicitProxy=p.route==='no_explicit_proxy';
+    const panel=el('section','probe-path-detail'),stages=el('div','probe-stages');
+    const timings=probeTimings(p),lastTime=Math.max(1,...timings.map(([,value])=>value??0));
+    timings.forEach(([label,value])=>{
+      const stage=el('div','probe-stage'),track=el('span','latency-bar'),marker=el('span');
+      marker.style.setProperty('--ratio',String((value??0)/lastTime));
+      track.setAttribute('aria-hidden','true');
+      track.append(marker);
+      stage.append(el('span','',label),el('strong','mono',value===null?'未取得':`${value} ms`),track);
+      stages.append(stage);
+    });
+    const routeDetail=noExplicitProxy?`${routeLabel}。curl 已禁用应用层代理，系统 VPN／TUN 仍可能转发这次请求。`:`${routeLabel}${p.proxy_address?` · ${p.proxy_address}`:''}。`;
+    const facts=el('dl','probe-facts');
+    for(const [label,value] of [['结果',outcome],['网址',p.target||'—'],['连接方式',routeDetail],['对端 IP',p.remote_ip||'未取得'],['HTTP 状态码',Number(p.http_code)>0?`HTTP ${p.http_code}`:'未取得'],['总耗时',probeElapsed(p)],['退出码',Number.isInteger(code)?`curl ${code}`:'未取得']]){
+      facts.append(el('dt','',label),el('dd',['对端 IP','HTTP 状态码','总耗时','退出码'].includes(label)?'mono':'',value));
+    }
+    const actions=el('div','probe-detail-actions');
+    const copy=el('button','secondary-button','复制测试结果'),raw=el('button','text-button','原始输出');
+    copy.addEventListener('click',()=>copyToolText(safeProbeText({...p,returncode:code}),'已复制技术结果与错误码，不含网址、IP 或原始日志。'));
+    raw.addEventListener('click',()=>openEvidence(`probe_${p.route}_${p.target}`));
+    actions.append(copy,raw);
+    panel.append(el('h3','probe-path-heading',routeLabel),stages,facts);
+    if(p.remote_ip)panel.append(el('p','field-help',isFakeIP(p.remote_ip)?'该对端属于基准测试保留网段，常用于 Fake-IP。':'显式代理请求的对端可能是本机代理。'));
+    if(p.detail||source?.error)panel.append(el('pre','probe-raw',[p.detail,source?.error].filter(Boolean).join('\n')));
+    panel.append(actions);
+    return panel;
+  }
   function renderProbes(items){
-    const probes=list(items),current=sample(),root=$('probes');
-    const longest=Math.max(1,...probes.map(p=>Number.isFinite(p.latency_ms)?p.latency_ms:0));
+    const current=sample(),root=$('probes');
+    const groups=[...groupProbes(items).values()].map(group=>({group,primary:primaryProbe(group,current)}));
+    const longest=Math.max(1,...groups.map(({primary})=>Number.isFinite(primary.latency_ms)?primary.latency_ms:0));
     root.replaceChildren();
-    probes.forEach((p,i)=>{
-      const source=list(current?.evidence).find(e=>e.id===`probe_${p.route}_${p.target}`);
-      const code=p.returncode??source?.returncode;
-      const tone=probeTone(p);
+    groups.forEach(({group,primary:p},i)=>{
+      const comparisons=group.filter(probe=>probe!==p);
+      const code=probeReturnCode(p,current);
+      const tone=probeTone(p,current);
       const row=el('tr',`probe-main-row ${tone}`);
       row.style.setProperty('--entry-delay',`${Math.min(i,8)*42}ms`);
-      row.dataset.probeStatus=p.status||'unknown';
+      row.dataset.probeStatus=tone;
+      row.dataset.probeTestCount=String(group.length);
 
       const host=targetHosts([p.target])[0],target=el('td','target');
       const link=websiteLink(p.target,host,'target-link');
       if(link)link.setAttribute('aria-label',`在浏览器打开 ${host}`);
       target.title=p.target||'';
       target.append(link||el('span','target-name',host||'未记录'));
-      const noExplicitProxy=p.route==='no_explicit_proxy'||/未指定|无应用层代理/.test(p.label||'');
-      const routeLabel=probeRouteLabel(p,probes);
-      if(noExplicitProxy&&systemProxyForTarget(probes,p.target))row.classList.add('comparison-row');
-      target.append(el('span','route-label',routeLabel));
+      const route=el('div','probe-route');
+      route.append(el('span','route-label',probeRouteLabel(p,group)));
+      target.append(route);
 
       const result=el('td','probe-result'),outcome=probeOutcome(p,current);
       const status=el('span',`result-text ${tone}`);
@@ -588,16 +672,18 @@
         const peer=el('span','probe-peer mono',p.remote_ip);
         peer.title=`对端 IP：${p.remote_ip}`;
         peer.setAttribute('aria-label',peer.title);
-        summary.append(peer);
-        if(isFakeIP(p.remote_ip))summary.append(el('span','metric-badge fake-ip','Fake-IP'));
-      }else if(Number.isInteger(code)&&code>0){
+        route.append(peer);
+        if(isFakeIP(p.remote_ip))route.append(el('span','metric-badge fake-ip','Fake-IP'));
+      }
+      if(Number.isInteger(code)&&code>0){
         summary.append(el('span','mono',`curl ${code}`));
       }
       if(summary.childElementCount)result.append(summary);
+      comparisons.forEach(probe=>result.append(probeComparison(probe,p,group,current)));
 
       const latency=el('td','latency mono');
       const elapsed=Number.isFinite(p.latency_ms)&&p.latency_ms>=0?p.latency_ms:null;
-      latency.append(el('span','',elapsed===null?'—':`${Math.round(elapsed)} ms`));
+      latency.append(el('span','',probeElapsed(p)));
       const bar=el('span','latency-bar'),fill=el('span');
       if(elapsed!==null){
         fill.style.setProperty('--ratio',String(elapsed/longest));
@@ -623,30 +709,11 @@
       detailRow.hidden=true;
       detailRow.id=`probe-detail-${i}`;
       const detail=el('td');detail.colSpan=4;
-      const panel=el('div','probe-detail-panel'),stages=el('div','probe-stages');
-      const timings=probeTimings(p),lastTime=Math.max(1,...timings.map(([,value])=>value??0));
-      timings.forEach(([label,value])=>{
-        const stage=el('div','probe-stage'),track=el('span','latency-bar'),marker=el('span');
-        marker.style.setProperty('--ratio',String((value??0)/lastTime));
-        track.setAttribute('aria-hidden','true');
-        track.append(marker);
-        stage.append(el('span','',label),el('strong','mono',value===null?'未取得':`${value} ms`),track);
-        stages.append(stage);
-      });
-      const routeDetail=noExplicitProxy?`${routeLabel}。curl 已禁用应用层代理，系统 VPN／TUN 仍可能转发这次请求。`:`${routeLabel}${p.proxy_address?` · ${p.proxy_address}`:''}。`;
-      const facts=el('dl','probe-facts');
-      for(const [label,value] of [['结果',outcome],['网址',p.target||'—'],['连接方式',routeDetail],['对端 IP',p.remote_ip||'未取得'],['退出码',Number.isInteger(code)?`curl ${code}`:'未取得']]){
-        facts.append(el('dt','',label),el('dd',label==='对端 IP'||label==='退出码'?'mono':'',value));
-      }
-      const actions=el('div','probe-detail-actions');
-      const copy=el('button','secondary-button','复制测试结果'),raw=el('button','text-button','原始输出');
-      copy.addEventListener('click',()=>copyToolText(safeProbeText({...p,returncode:code}),'已复制技术结果与错误码，不含网址、IP 或原始日志。'));
-      raw.addEventListener('click',()=>openEvidence(`probe_${p.route}_${p.target}`));
-      actions.append(copy,raw);
-      panel.append(stages,el('p','field-help','curl 累计时点，从请求开始计时，不能相加。0 ms 可能表示此阶段未执行。'),facts);
-      if(p.remote_ip)panel.append(el('p','field-help',isFakeIP(p.remote_ip)?'该对端属于基准测试保留网段，常用于 Fake-IP。':'显式代理请求的对端可能是本机代理。'));
-      if(p.detail||source?.error)panel.append(el('pre','probe-raw',[p.detail,source?.error].filter(Boolean).join('\n')));
-      panel.append(actions);detail.append(panel);detailRow.append(detail);
+      const panel=el('div','probe-detail-panel');
+      panel.append(el('p','field-help','curl 累计时点，从请求开始计时，不能相加。0 ms 可能表示此阶段未执行。'));
+      const paths=el('div','probe-paths');
+      for(const probe of [p,...comparisons])paths.append(renderProbePath(probe,group,current));
+      panel.append(paths);detail.append(panel);detailRow.append(detail);
       button.addEventListener('click',()=>{
         const open=button.getAttribute('aria-expanded')!=='true';
         detailRow.hidden=!open;
@@ -999,7 +1066,8 @@
       "本工具只读采集这台 Mac 的网络接口、默认路由、DNS 服务器、系统代理和 VPN／TUN 信息。检查和修复建议均不会修改网络设置。在“当前检查”可将默认的五个网址替换为出现问题的网站，最多六个。",
       "每个网址在未指定代理的路径上发送一次 HTTP GET 请求。有可用的对照代理时，会额外通过该代理请求同一网址。每条路径分别记录域名解析、TCP 连接、TLS 安全连接和内容下载的结果。建立连接限时 3 秒，一次请求总计限时 6 秒；正文最多下载 1 MiB。检查不会加载页面里的图片、脚本等其他资源，也不会跟随网页跳转。",
       "curl 没有使用浏览器的 Cookie 和登录账号。需要登录、视频通话、上传或长时间连接的功能，请回到对应 App 实际操作，再结合这里同一时刻的结果判断。",
-      "“未指定代理”路径仍可能经过系统 VPN 或 TUN。打开“原始信息”可查看本轮实际配置、检查范围和命令输出。已适配的本机代理控制接口可提供模式、策略组和连接快照，短连接可能在采集前已结束；未取得时可按提示手动核对。"
+      "“未指定代理”路径仍可能经过系统 VPN 或 TUN。打开“原始信息”可查看本轮实际配置、检查范围和命令输出。",
+      "“本机代理软件”优先显示正在监听系统代理或手动对照代理端口的进程。即使软件未适配控制接口，也可据此找到对应软件，手动查看模式、规则和连接日志。仅检测到软件在运行时，还需核对它是否接管了故障 App 的流量。已适配的控制接口可以提供模式、策略组和连接快照，短连接可能在采集前已结束。"
     ]
   },
   {

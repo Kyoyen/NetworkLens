@@ -14,6 +14,8 @@ import tempfile
 import time
 from urllib.parse import urlsplit, urlunsplit
 
+from .proxy_clients import identify_client, identify_system_extension, safe_process_name
+
 MAX_TARGETS = 6
 DEFAULT_TARGETS = ['https://www.baidu.com/', 'https://www.apple.com/', 'https://github.com/',
                    'https://www.google.com/', 'https://chatgpt.com/']
@@ -81,13 +83,51 @@ def validate_proxy(value):
     return urlunsplit((p.scheme, p.netloc, '', '', ''))
 
 
+def _netstat_owner(fields, header):
+    named_pid = rb'([^:\s]+):([1-9]\d{0,9})'
+    if header is None:
+        # 无表头的简化输出只在存在唯一署名时采用。
+        named = [m for token in fields[6:] if (m := re.fullmatch(named_pid, token))]
+        if len(named) == 1:
+            return safe_process_name(named[0][1].decode('utf-8', 'replace')), named[0][2].decode()
+        return '', ''
+    # Darwin 版本间列顺序不同；effective/delegated 进程不一定持有监听套接字。
+    if b'pid' in header:
+        index = header.index(b'pid')
+        if index < len(fields) and re.fullmatch(rb'[1-9]\d{0,9}', fields[index]):
+            return '', fields[index].decode()
+    label = next((key for key in (b'process:pid', b'process', b'pid') if key in header), None)
+    if not label:
+        return '', ''
+    index = header.index(label)
+    for end in range(index + 1, min(index + 5, len(fields)) + 1):
+        # 仅允许识别库中的多词进程名跨过空格，避免跨列读取后面的其他所有者。
+        candidate = b' '.join(fields[index:end])
+        match = re.fullmatch(rb'([^:]+):([1-9]\d{0,9})', candidate)
+        if match:
+            name = safe_process_name(match[1].decode('utf-8', 'replace'))
+            if name:
+                return name, match[2].decode()
+            if end == index + 1:
+                return '', match[2].decode()
+            break
+    if label == b'process' and index < len(fields):
+        return safe_process_name(fields[index].decode('utf-8', 'replace')), ''
+    return '', ''
+
+
 def _netstat_listeners(lines):
-    """只保留本地监听地址，避免将活动连接和对端地址写入采样。"""
+    """只解析 LISTEN；进程和 PID 暂用于本轮端口反查，不作为原始输出返回。"""
     addresses = set()
+    owners = set()
+    header = None
     retained_size = 0
     complete = True
     for line in lines:
-        fields = line.split(None, 6)
+        if line.split(None, 1)[:1] == [b'Proto']:
+            header = re.sub(rb'(Local|Foreign)\s+Address', rb'\1', line).lower().split()
+            continue
+        fields = line.split()
         if len(fields) < 6 or fields[0] not in (b'tcp4', b'tcp6', b'tcp46', b'tcp') or fields[5] != b'LISTEN':
             continue
         host, _, port = fields[3].decode('ascii', errors='replace').rpartition('.')
@@ -108,7 +148,57 @@ def _netstat_listeners(lines):
                 complete = False
                 break
             addresses.add(endpoint)
-    return '\n'.join(sorted(addresses)), complete
+        name, pid = _netstat_owner(fields, header)
+        if name or pid:
+            owners.add((endpoint, fields[0].decode(), name, pid))
+    return '\n'.join(sorted(addresses)), complete, owners
+
+
+def _lsof_listeners(output):
+    pid = name = family = ''
+    for line in output.splitlines():
+        tag, value = line[:1], line[1:]
+        if tag == 'p':
+            pid, name, family = value if value.isdigit() else '', '', ''
+        elif tag == 'c':
+            name = safe_process_name(value) if pid else ''
+        elif tag == 't':
+            family = {'IPv4': 'tcp4', 'IPv6': 'tcp6'}.get(value, '')
+        elif tag == 'n':
+            yield value, family, name, pid
+
+
+def _proxy_listener_owners(records, process_index, system, manual):
+    configured = [(urlsplit(url), 'system') for url in system]
+    if manual:
+        configured.append((urlsplit(manual), 'manual'))
+    owners = set()
+    for endpoint, family, name, pid in records:
+        if pid in process_index:
+            # comm 可以补全内核截短的名称，并识别同一 PID 的应用包或排除扩展。
+            process_name, app = process_index[pid]
+            if name and not process_name.casefold().startswith(name.casefold()):
+                # 两份快照间进程可能已退出、PID 被复用，放弃有冲突的归属。
+                continue
+            name = process_name
+        else:
+            app = identify_client(name)
+        if not name:
+            continue
+        host, _, port = endpoint.rpartition(':')
+        host = host.strip('[]')
+        for url, source in configured:
+            if str(url.port) != port:
+                continue
+            hosts = ('127.0.0.1', '::1') if url.hostname == 'localhost' else (url.hostname,)
+            for address in map(ipaddress.ip_address, hosts):
+                wildcard = (host == '*' and (family in ('tcp46', f'tcp{address.version}')
+                            or (family in ('', 'tcp') and url.hostname == 'localhost')))
+                if wildcard or host in (str(address), '0.0.0.0' if address.version == 4 else '::'):
+                    owners.add((name, app or '', url.port, source))
+                    break
+    return [dict(process=name, app=app, port=port, source=source)
+            for name, app, port, source in sorted(owners)]
 
 
 def run_command(item, timeout=5, env=None):
@@ -116,6 +206,7 @@ def run_command(item, timeout=5, env=None):
     key, label, args = item
     start = time.monotonic()
     status, code, error = 'ok', None, ''
+    transient = {}
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
             completed = subprocess.run(args, stdout=out, stderr=err, timeout=timeout, env=env, stdin=subprocess.DEVNULL, check=False)
@@ -131,17 +222,27 @@ def run_command(item, timeout=5, env=None):
         if key == 'processes':
             # Inspect the entire ps stream before bounding the retained matches.
             # Taking its tail first can silently hide a long-running VPN process.
-            names = (b'stash', b'clash', b'mihomo', b'surge', b'proxifier', b'sing-box', b'shadow', b'v2ray', b'xray', b'tailscale', b'wireguard', b'warp')
+            index = {}
+            system_extension_apps = set()
             out.seek(0)
             retained = bytearray()
             truncated = False
             for line in out:
-                path = line.lower()
-                if b'.appex/' not in path and any(name in path for name in names):
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                path = parts[1].decode('utf-8', errors='replace')
+                client = identify_client(path)
+                index[parts[0].decode()] = (safe_process_name(path), client)
+                if client:
+                    if identify_system_extension(path):
+                        system_extension_apps.add(client)
                     room = MAX_OUTPUT - len(retained)
                     retained.extend(line[:room])
                     truncated = truncated or len(line) > room
             output = retained.decode('utf-8', errors='replace')
+            transient['_process_index'] = index
+            transient['_system_extension_apps'] = system_extension_apps
             if truncated:
                 status = 'unknown'
                 output += '\n[匹配的代理进程输出超过上限，仅保留前 24000 字节]'
@@ -149,11 +250,14 @@ def run_command(item, timeout=5, env=None):
                 output = '未在已读取进程中匹配到常见代理/VPN 名称；这不能排除其他代理。'
         elif key == 'netstat_listeners':
             out.seek(0)
-            output, complete = _netstat_listeners(out)
+            output, complete, transient['_owners'] = _netstat_listeners(out)
             if not complete:
                 status, error = 'unknown', '部分 TCP 监听地址无法解析或超过保留上限。'
         else:
             out.seek(max(0, size - MAX_OUTPUT))
+            if key == 'listeners' and size > MAX_OUTPUT:
+                # 尾段可能从某个进程名中间开始，舍弃这行并等下一个完整的 p 记录。
+                out.readline()
             output = out.read(MAX_OUTPUT).decode('utf-8', errors='replace')
             if size > MAX_OUTPUT:
                 status = 'unknown'
@@ -166,7 +270,7 @@ def run_command(item, timeout=5, env=None):
         lines = output.splitlines()
         if len(lines) > 200:
             output = '[仅保留末尾 200 行]\n' + '\n'.join(lines[-200:])
-    return {'id': key, 'label': label, 'command': clean_text(' '.join(args)), 'status': status,
+    return {**transient, 'id': key, 'label': label, 'command': clean_text(' '.join(args)), 'status': status,
             'output': clean_text(output), 'error': clean_text(error), 'duration_ms': round((time.monotonic() - start) * 1000), 'returncode': code}
 
 
@@ -393,7 +497,7 @@ def collect(targets=None, extra_proxy='', include_logs=False):
         ('services', '网络服务顺序', ['/usr/sbin/networksetup', '-listnetworkserviceorder']),
         ('vpn', '系统 VPN 连接列表', ['/usr/sbin/scutil', '--nc', 'list']),
         ('processes', '可见代理与 VPN 进程（仅名称）', ['/bin/ps', '-axo', 'pid=,comm=']),
-        ('listeners', '当前用户可见 TCP 监听端口', ['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcn']),
+        ('listeners', '当前用户可见 TCP 监听端口', ['/usr/sbin/lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcnt']),
         _TCP_LISTENERS,
     ]
     if include_logs:
@@ -455,11 +559,23 @@ def collect(targets=None, extra_proxy='', include_logs=False):
     fact('vpn_services', '系统 VPN 服务', vpn_display or ('未列出已注册服务' if by_id['vpn']['status'] == 'ok' else '未能读取'), 'ok' if by_id['vpn']['status'] == 'ok' else 'unknown', '这里列出 macOS 登记的 VPN 及连接状态。要查看代理软件的规则/全局模式、所选节点和网站使用的规则，请打开该软件；这些设置不会完整显示在系统 VPN 列表里。')
     fact('ipv6', 'IPv6 默认路由', route6.get('interface', '未获得'), 'ok' if route6.get('interface') else 'info' if by_id['route6'].get('returncode') == 0 or 'not in table' in by_id['route6'].get('error', '').lower() else 'unknown', '没有 IPv6 默认路由在 IPv4 网络中可能是正常情况，不能单独判定断网。')
     fact('environment', '终端代理变量', f'发现 {len(env_values)} 项' if env_values else '未设置终端代理变量', 'info' if not env_values else 'ok', 'HTTP_PROXY、HTTPS_PROXY 等环境变量可让终端程序使用代理。这里显示本工具启动时读到的变量；从 Finder 和终端启动可能不同。其他 App 是否使用代理，需要查看各自的设置。')
-    process_lines = by_id['processes']['output'].splitlines()
-    process_names = [Path(line.strip().split(maxsplit=1)[-1]).name for line in process_lines if re.match(r'^\s*\d+\s+', line)]
-    fact('proxy_apps', '可见代理 / VPN 进程', '、'.join(dict.fromkeys(process_names)) or '未匹配到常见名称', 'unknown', '这里按进程名称查找正在运行的常见代理/VPN 程序。请打开对应软件确认是否已连接，并查看所选节点、规则/全局模式和连接日志。')
-    listeners = {line[1:] for line in by_id['listeners']['output'].splitlines() if line.startswith('n')}
+    processes = by_id['processes']
+    process_index = processes.pop('_process_index', {})
+    process_apps = {app for _, app in process_index.values() if app}
+    system_extension_apps = processes.pop('_system_extension_apps', ())
+    processes['output'] = '\n'.join(sorted({name for name, app in process_index.values() if app}))
+    if not processes['output']:
+        processes['output'] = '未在已读取进程中匹配到常见代理/VPN 名称。'
+    visible_sockets = list(_lsof_listeners(by_id['listeners']['output']))
+    listeners = {endpoint for endpoint, _, _, _ in visible_sockets}
+    # 证据、历史记录和分享只保留地址；临时 PID 索引不进入 sample。
+    by_id['listeners']['output'] = '\n'.join('n' + endpoint for endpoint in sorted(listeners))
     system_listeners = by_id['netstat_listeners']
+    records = [*visible_sockets, *system_listeners.pop('_owners', ())]
+    owners = _proxy_listener_owners(records, process_index,
+                                    proxy_candidates if by_id['proxy']['status'] == 'ok' else [], extra_proxy)
+    process_names = sorted(process_apps | {owner['app'] or owner['process'] for owner in owners})
+    fact('proxy_apps', '可见代理 / VPN 进程', '、'.join(process_names) or '未确认', 'info' if process_names else 'unknown', '按可见进程及本机代理端口的监听记录识别软件。规则、节点与实际流量可在软件的连接日志中核对。')
     listeners.update(system_listeners['output'].splitlines())
     fact('listeners', 'TCP 监听端口', f'{len(listeners)} 个地址 / 端口', system_listeners['status'], '合并系统套接字表与当前用户可见的监听地址，同一地址和端口只计一次。监听服务可能属于代理或其他程序，请在代理软件中核对端口。')
     tested_addresses = list(dict.fromkeys(address for _, address, _ in jobs if address))
@@ -494,7 +610,10 @@ def collect(targets=None, extra_proxy='', include_logs=False):
 
     findings.extend(probe_findings(sample))
     from .proxy_runtime import collect_proxy_runtime
-    sample['proxy_runtime'] = collect_proxy_runtime()
+    sample['proxy_runtime'] = collect_proxy_runtime(
+        process_apps=process_apps if processes['status'] == 'ok' or process_apps else None,
+        system_extension_apps=system_extension_apps,
+        listener_owners=owners)
     sample['fingerprint']['代理软件模式与策略组'] = [{'app': c['app'], 'status': c['status'], 'mode': c.get('mode', ''), 'groups': sorted(c.get('groups', []), key=lambda g: g['name'])} for c in sample['proxy_runtime']['clients']]
     sample['duration_ms'] = round((time.monotonic() - started) * 1000)
     from .diagnosis import assess
