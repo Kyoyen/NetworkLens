@@ -445,6 +445,70 @@ assert.match(html,/<button id="observe-results" class="secondary-button"/);
 assert.match(html,/<button id="target-bulk-toggle"[^>]*aria-expanded="false" aria-controls="target-bulk"/);
 assert.match(html,/<div id="target-bulk"[^>]*\bhidden>/);
 for(const filter of ['all','ok','attention'])assert.match(html,new RegExp(`data-probe-filter="${filter}" aria-pressed="${filter==='all'}"`));
+async function testReplay(){
+ const fields={},requests=[];
+ const state={busy:true,reproduction:{status:'running',started:'now',remaining_seconds:42,attempts:[]}};
+ const test={URL,state,credentialWarning:'凭据',el:mockElement,list:sandbox.list,containsCredentials:sandbox.containsCredentials,
+  probeRouteLabel:sandbox.probeRouteLabel,probeOutcome:sandbox.probeOutcome,time:v=>v,
+  pending:false,selectedSession:'',shareSource:()=>'session',sample:()=>({}),data:()=>state,
+  showInputError(){},invalidateShare(){requests.push('invalidate');},
+  action:async(path,body)=>requests.push([path,body.outcome,body.error]),
+  $:id=>fields[id]??={...mockElement(),selectedIndex:0,classList:{toggle(){}},querySelectorAll:()=>[]}};
+ vm.runInNewContext(section('  function replayBusy(', "  $('replay-picker').addEventListener"),test);
+ const item=state.reproduction;
+ item.app='Test';
+ item.target='https://service.test/private';
+ item.references=['https://ref.test/'];
+ assert.match(test.replayScope(item),/本轮参照 · ref.test/);
+ assert.match(test.replayScope({...item,references:[]}),/无其他参照/);
+ assert.match(test.replayScope({...item,target:''}),/未填写服务地址/);
+ assert(sandbox.containsCredentials('令牌：abc'));
+ test.renderReplay();
+ assert.equal(fields['replay-active'].hidden,false);
+ assert.match(fields['replay-title'].textContent,/请稍候/);
+ const probe={target:'https://service.test/private',role:'target',http_code:403,returncode:0,route:'no_explicit_proxy'};
+ item.attempts=[{outcome:'failure',error:'secret=private'},{outcome:'pending',change:'更换网络',
+  samples:[{phase:'before',probes:[probe,{...probe,route:'explicit_proxy',proxy_source:'system',http_code:401},{...probe,role:'reference',http_code:200,target:'https://ref.test/'}]}]}];
+ test.renderReplay();
+ assert.match(fields['replay-title'].textContent,/重做/);
+ const evidence=JSON.stringify(fields['replay-evidence'].children);
+ for(const label of ['开始前','期间','结束后','未指定代理（对照） · HTTP 403','系统代理 · HTTP 401','HTTP 200','服务 service.test','参照 ref.test','更换网络','操作失败'])assert(evidence.includes(label),label);
+ assert(!evidence.includes('private'));
+ const refs=JSON.stringify(test.replayEvidence({...item,target:''}));
+ assert(!refs.includes('服务 service.test'));
+ assert(refs.includes('参照 service.test'));
+ fields['replay-error'].value='Bearer private';
+ await test.finishReplay('failure');
+ assert.equal(requests.length,0);
+ fields['replay-error'].value='HTTP 401';
+ await test.finishReplay('failure');
+ assert.deepEqual(requests,['invalidate',['/api/reproduction/finish','failure','HTTP 401']]);
+ item.status='finishing';
+ test.renderReplay();
+ assert(fields['replay-active'].hidden&&fields['replay-again'].hidden);
+ await test.finishReplay('success');
+ assert.equal(requests.length,2);
+ state.busy=false;
+ test.sample=()=>({assessment:{issues:[{id:'app_check'}]}});
+ item.status='completed';
+ item.attempts.at(-1).outcome='success';
+ test.renderReplay();
+ assert(fields['assessment-section'].hidden&&fields['snapshot-guidance'].hidden);
+ test.sample=()=>({assessment:{issues:[{id:'dns'}]}});
+ test.renderReplay();
+ assert(!fields['assessment-section'].hidden);
+ item.attempts.at(-1).outcome='timeout';
+ item.status='timeout';
+ test.renderReplay();
+ assert.match(fields['replay-title'].textContent,/超时/);
+ assert.equal(fields['replay-again'].hidden,false);
+ test.selectedSession='old';
+ test.renderReplay();
+ assert(fields['replay-again'].hidden&&fields['replay-quick'].hidden);
+ await test.finishReplay('success');
+ assert.equal(requests.length,2);
+}
+
 async function testSingleSiteRecheck(){
  const targets=['https://first.test/','https://second.test/'];
  const requests=[];
@@ -486,8 +550,8 @@ async function testRestoreAutomaticProxy(){
  assert.equal(test.selection,'');assert.equal(requests.length,2);
 }
 
-Promise.all([testSingleSiteRecheck(),testRestoreAutomaticProxy()]).then(()=>{
- console.log(`Web checks passed: atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation and restoration, credential blocking, evidence filtering, sharing review gates and proxy option, stale preview rejection, inactive and unknown proxy rendering, single-site recheck, Fake-IP and system proxy detection, controlled clipboard fields, sample comparison, evidence categories, active record protection, DOM IDs, target entry and limits, system KPI values and fallbacks, grouped probe rendering, filters, route detail and cumulative timing.`);
+Promise.all([testReplay(),testSingleSiteRecheck(),testRestoreAutomaticProxy()]).then(()=>{
+ console.log(`Web checks passed: reproduction phases and read-only history, atomic error-code search, AND search, ${queries.length} diagnostic help queries, settings validation and restoration, credential blocking, evidence filtering, sharing review gates and proxy option, stale preview rejection, inactive and unknown proxy rendering, single-site recheck, Fake-IP and system proxy detection, controlled clipboard fields, sample comparison, evidence categories, active record protection, DOM IDs, target entry and limits, system KPI values and fallbacks, grouped probe rendering, filters, route detail and cumulative timing.`);
 }).catch(err=>{
  console.error(err);
  process.exitCode=1;

@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .collector import DEFAULT_TARGETS, MAX_TARGETS
+from .diagnosis import reproduction_rows, trusted_system_probe
 
 
 DEFAULT_OPTIONS = {
@@ -137,6 +138,7 @@ COPY_FIELDS = {"f": ("ai_chat_text", "交给 AI 对话的全文"), "s": ("search
 
 
 HELP = [
+    ("故障复现", "检查后按 9。S 已恢复，O 偶尔发生，F 填写 App 和操作。等待操作前采样，再回 App 重试。60 秒内按 S 成功、F 失败或 X 取消。再次按 F 可记录调整并对照。"),
     ("先做一次检查", "按 C 开始，通常需要几秒到二十秒。工具会读取这台 Mac 的网络设置，并访问检查设置中的网址。检查结果显示网页能否下载、失败在哪一步；登录、聊天、上传等功能请回到原来的应用中重试。检查不会修改网络设置，等待期间可以查看上次结果。"),
     ("观察一个时段", "按 M 开始，每 30 秒检查一次，默认持续 10 分钟。按 4 可调整频率和时长；观察期间按 M 停止。当前正在进行的检查可能要等到超时后才结束。"),
     ("记下你做过的操作", "按 N，输入例如‘11:20 切换到手机热点’。把真实操作与自动记录的变化放在同一时间线上，能帮助判断异常从哪里开始。"),
@@ -217,7 +219,45 @@ class TerminalUI:
         sample = samples[-1] if samples else {}
         assessment = sample.get("assessment") or {}
         issues = assessment.get("issues") or []
-        if self.page == 1:
+        case = state.get("reproduction") or {}
+        status = case.get("status")
+        recovered = bool(case and case["attempts"][-1]["outcome"] == "success")
+        if recovered:
+            issues = [issue for issue in issues if issue.get("id") not in ("app_check", "app_proxy_hint")]
+        if self.page in (1, 9) and (sample or self.page == 9):
+            if self.history_id:
+                if self.page == 9:
+                    add("历史复现 · 只读 · L 返回实时", bold=True)
+                elif case or state.get("reproduction_history"):
+                    add("9 查看历史复现 · 只读")
+            elif status == "running":
+                ready = any(s.get("phase") == "before" for s in case["attempts"][-1]["samples"])
+                hint = "回到 App 重做原操作" if ready else "正在采集操作前状态，请稍候"
+                add(f"复现剩余 {case['remaining_seconds']} 秒 · {hint}", "warn", True)
+                add("S 操作成功 · F 操作失败 · X 取消复现")
+            elif status == "finishing":
+                add("反馈已记录，正在采集操作后状态，请稍候。", bold=True)
+            elif state.get("busy") or state.get("monitoring") or not sample:
+                if self.page == 9:
+                    add("请等待检查结束或按 M 停止观察。" if sample else "请先按 C 完成一次检查。")
+            elif case:
+                if self.page == 1:
+                    short("9 复现对照 · " + case["assessment"]["title"] + " · F 再次验证")
+                else:
+                    add("F 再次验证 · 可记录调整并比较结果")
+                if case["attempts"][-1]["outcome"] == "occasional":
+                    add("M 开始持续观察 · N 标记故障发生时间")
+            else:
+                add("原操作如何？ S 已恢复 · F 仍失败，开始复现 · O 偶尔发生", bold=True)
+        if self.page == 9:
+            if not case:
+                add("本次检查暂无复现记录。")
+            if case:
+                self.replay_details(case, add)
+            for archived in reversed(state.get("reproduction_history") or []):
+                add("此前的复现 · 只读", bold=True)
+                self.replay_details(archived, add)
+        elif self.page == 1:
             clients = (sample.get("proxy_runtime") or {}).get("clients") or []
             known = [client for client in clients if client.get("running") is True or
                      (client.get("mode") and client.get("running") is not False)]
@@ -238,7 +278,7 @@ class TerminalUI:
                 summary = sample.get("summary") or {}
                 add(summary.get("title", "已完成采集"), summary.get("level", "unknown"), True)
                 add(summary.get("detail", ""))
-                if assessment.get("snapshot_note"):
+                if assessment.get("snapshot_note") and not recovered:
                     add(assessment["snapshot_note"] + " 按 6 查看观察结论。")
                 if known:
                     shown = [c for c in known if c.get("listener_ports")] or known[:1]
@@ -279,6 +319,8 @@ class TerminalUI:
                     steps(issues[0])
                     if len(issues) > 1:
                         add(f"另有 {len(issues) - 1} 项说明，按 5 逐项查看。")
+                elif recovered:
+                    add(case["assessment"]["next_step"])
                 else:
                     add("按 C 再次检查；问题偶发时按 M 持续观察。")
                 remedies = sample.get("remedies") or []
@@ -365,7 +407,10 @@ class TerminalUI:
             add("系统日志默认关闭。打开后尝试读取最近 5 分钟的网络日志；可能因权限而缺失。导出后请检查再分享。")
             add("目标会收到检查请求；网址不能包含账户、查询参数或片段。耗时检查不会并发堆积。")
         elif self.page == 5:
-            if not issues:
+            if recovered and not issues:
+                add(case["assessment"]["title"], bold=True)
+                add(case["assessment"]["next_step"])
+            elif not issues:
                 add("暂无排查详情。按 C 开始检查；旧记录的补充说明在第 2 页。")
             else:
                 self.issue_index = min(max(0, self.issue_index), len(issues) - 1)
@@ -505,6 +550,40 @@ class TerminalUI:
                 add("采集限制：" + str(limitation))
         return result
 
+    @staticmethod
+    def replay_details(case, add):
+        outcomes = {"pending": "未反馈", "success": "成功", "failure": "失败", "occasional": "偶尔发生",
+                    "cancelled": "已取消", "timeout": "超时未反馈"}
+        context = " · ".join(case.get(k) or "" for k in ("app", "operation", "symptom", "target") if case.get(k))
+        if context:
+            add(context, raw=True)
+        if "references" in case and case.get("app"):
+            add("参照网址 · " + ("、".join(case["references"]) or "上次检查没有其他可用网址"), raw=True)
+        if case["status"] not in ("running", "finishing"):
+            assessment = case["assessment"]
+            add(assessment["title"], bold=True)
+            add(assessment["explanation"])
+            add("下一步 · " + assessment["next_step"], bold=True)
+        for index, attempt in reversed(list(enumerate(case["attempts"], 1))):
+            add(f"第 {index} 次 · {clock(attempt['started'])} · 本人反馈 {outcomes.get(attempt['outcome'], '未记录')}", bold=True)
+            for key, label in (("change", "调整"), ("error", "报错")):
+                if attempt.get(key):
+                    add(label + " · " + attempt[key], raw=True)
+            if not attempt.get("samples"):
+                continue
+            rows = list(reproduction_rows(attempt, case.get("target")))
+            for phase, label in (("before", "操作前"), ("during", "操作中"), ("after", "操作后")):
+                points = [row for row in rows if row[0].get("phase") == phase]
+                if not points:
+                    add(label + " · 暂无网站结果")
+                for point, probe, role, _, _ in points:
+                    route = "未指定代理"
+                    if probe.get("route") == "explicit_proxy":
+                        route = "系统代理" if trusted_system_probe(point, probe) else "指定代理"
+                    http = f"HTTP {probe['http_code']}" if probe.get("http_code") else "无 HTTP 响应"
+                    rc = f" · curl {probe['returncode']}" if probe.get("returncode") else ""
+                    add(f"{label} {clock(point.get('timestamp'))} · {role} {probe['target']} · {route} · {http}{rc}", raw=True)
+
     def settings(self) -> list[tuple[str, str]]:
         targets = self.options["targets"] + [""] * MAX_TARGETS
         return [(f"目标 {i + 1}", targets[i] or "（不检查）") for i in range(MAX_TARGETS)] + [
@@ -537,10 +616,10 @@ class TerminalUI:
         else:
             self.put(1, 2, activity + f" · 本次 {len(state.get('samples') or [])} 次记录", self.color("ok"))
             self.put(2, 2, "H 历史记录 · L 返回实时")
-        nav = "1概览 2原始 3帮助 4设置 5排查 6动态 7求助 8代理"
-        self.put(3, 2, nav if w >= 52 else "1概览 2原始 3帮助 4设置 5排查 6动态", curses.A_BOLD)
-        if w < 52:
-            self.put(2, 2, "H 历史 · L 实时 · 7 搜索求助 · 8 代理")
+        nav = "1概览 2原始 3帮助 4设置 5排查 6动态 7求助 8代理 9复现"
+        self.put(3, 2, nav if w >= 58 else "1概览 2原始 3帮助 4设置 5排查 6动态", curses.A_BOLD)
+        if w < 58:
+            self.put(2, 2, "H 历史 · L 实时 · 7 求助 · 8 代理 · 9 复现")
         self.put(4, 2, "─" * max(0, w - 5))
         rows = self.rows(state, max(1, w - 5))
         capacity = max(1, h - 9)
@@ -553,7 +632,7 @@ class TerminalUI:
         self.put(h - 1, 2, f"H 历史 · L 实时 · ↑↓ 滚动 · PgUp/PgDn · {self.offset + 1}/{max(1, len(rows))}")
         self.screen.refresh()
 
-    def prompt(self, title: str, initial: str = "") -> str | None:
+    def prompt(self, title: str, initial: str = "", *, feedback: bool = False) -> str | None:
         value = clean(initial).replace("\n", " ")
         try:
             curses.curs_set(1)
@@ -563,10 +642,19 @@ class TerminalUI:
             while True:
                 h, w = self.screen.getmaxyx()
                 y = max(0, h - 4)
+                heading = title
+                if feedback:
+                    live = self.manager.state()
+                    current = live.get("reproduction") or {}
+                    if current.get("status") != "running" or not current["remaining_seconds"]:
+                        self.notice = "本轮已结束，未提交报错。"
+                        return None
+                    self.draw(live)
+                    heading = f"剩余 {current['remaining_seconds']} 秒 · {title}"
                 for row in range(y, h):
                     self.screen.move(row, 0)
                     self.screen.clrtoeol()
-                self.put(y, 1 if w > 2 else 0, title, curses.A_BOLD)
+                self.put(y, 1 if w > 2 else 0, heading, curses.A_BOLD)
                 visible = value
                 while visible and width(visible) > max(1, w - 4):
                     visible = visible[1:]
@@ -664,6 +752,9 @@ class TerminalUI:
 
     def prepare_share(self, state: dict[str, Any]) -> dict[str, Any] | None:
         self.share_preview = {}
+        if not self.history_id and (state.get("reproduction") or {}).get("status") in ("running", "finishing"):
+            self.notice = "复现结束后再按 R 生成预览。"
+            return None
         if not self.display_state(state).get("samples"):
             self.notice = "没有完成的检查可分享，请先按 C 检查。"
             return None
@@ -794,6 +885,8 @@ class TerminalUI:
         return dict(live_state, samples=self.history_data.get("samples", []),
                     events=self.history_data.get("events", []), session_id=self.history_id,
                     session_assessment=self.history_data.get("session_assessment", {}),
+                    reproduction=self.history_data.get("reproduction"),
+                    reproduction_history=self.history_data.get("reproduction_history", []),
                     manual_proxy=self.history_data.get("manual_proxy", {}))
 
     def edit_manual_proxy(self, state: dict[str, Any]):
@@ -828,13 +921,54 @@ class TerminalUI:
         self.share_preview = {}
         self.page, self.offset = 1, 0
 
+    def replay_action(self, key, state):
+        if self.history_id:
+            self.notice = "历史复现只读。按 L 返回实时。"
+            return
+        case = state.get("reproduction") or {}
+        if case.get("status") == "running":
+            error = ""
+            if key == "f":
+                error = self.prompt("错误码或简短报错（可留空，勿填凭据）", feedback=True)
+                if error is None:
+                    return
+            elif key == "o":
+                return
+            outcome = {"s": "success", "f": "failure", "x": "cancelled"}[key]
+            self.manager.finish_reproduction(dict(outcome=outcome, error=error))
+        elif state.get("busy") or state.get("monitoring") or case.get("status") == "finishing":
+            self.notice = "请等待本轮结束或按 M 停止持续观察。"
+            return
+        elif not state.get("samples"):
+            self.notice = "请先按 C 完成一次检查。"
+            return
+        elif key == "f":
+            data = {}
+            for field, title in (("app", "App 名称（必填，勿填凭据）"), ("operation", "要重复的操作（必填）"),
+                                 ("symptom", "故障现象（可留空）"), ("target", "服务网址（可留空，HTTP/HTTPS，去掉参数）· 从上次检查选参照"),
+                                 ("change", "做了什么调整（可留空，回车开始 60 秒复现）")):
+                value = self.prompt(title, case.get(field, ""))
+                if value is None:
+                    return
+                data[field] = value
+            self.manager.start_reproduction(data)
+        elif not case and key in ("s", "o"):
+            self.manager.finish_reproduction(dict(outcome="success" if key == "s" else "occasional"))
+        else:
+            return
+        self.page, self.offset = 9, 0
+        self.share_preview = {}
+        self.notice = "网站探测无法确认 App 内的操作结果。"
+
     def action(self, key: Any, state: dict[str, Any]):
         if isinstance(key, str):
             key = key.lower()
         if key in ("q", "\x03"):
             self.running = False
-        elif key in ("1", "2", "3", "4", "5", "6", "8"):
+        elif key in ("1", "2", "3", "4", "5", "6", "8", "9"):
             self.page, self.offset = int(key), 0
+        elif self.page in (1, 9) and key in ("s", "f", "o", "x"):
+            self.replay_action(key, state)
         elif key == "7" or (key == "r" and self.page == 7):
             self.page, self.offset = 7, 0
             self.prepare_share(state)

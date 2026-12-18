@@ -537,6 +537,24 @@ def _session_notes(samples, events):
     return notes
 
 
+def _path_key(sample, probe):
+    target, route = probe.get('target'), probe.get('route')
+    if route != 'explicit_proxy':
+        return target, route
+    fallback = next((f.get('value') for f in sample.get('facts') or [] if f.get('id') == 'proxy_test'), '')
+    return (target, route, probe.get('proxy_source'), trusted_system_probe(sample, probe),
+            tested_proxy_address(probe, fallback))
+
+
+def _rechecked(failed, passed):
+    # A legacy explicit probe without a recorded endpoint cannot prove a match.
+    return bool(failed and failed <= passed and all(key[1] != 'explicit_proxy' or key[-1] for key in failed))
+
+
+def _success(probe, category):
+    return category == 'ok' and 200 <= int(probe.get('http_code') or 0) < 300
+
+
 def assess_session(samples, events):
     observations = defaultdict(list)
     states, triggers = [], []
@@ -544,8 +562,9 @@ def assess_session(samples, events):
     failed_rounds = all_failed_rounds = comparison_failures = 0
     system_observed = False
     qualified_responses = set()
+    failed_paths = set()
     for index, sample in enumerate(samples):
-        results, judged = {}, {}
+        results, judged, successful = {}, {}, set()
         for probe in sample.get('probes') or []:
             target, route = probe.get('target'), probe.get('route')
             if not target or not route:
@@ -556,6 +575,10 @@ def assess_session(samples, events):
                 comparison_failures += not reachable
             else:
                 judged[target, route] = reachable
+                if not reachable:
+                    failed_paths.add(_path_key(sample, probe))
+                elif _success(probe, category):
+                    successful.add(_path_key(sample, probe))
                 system_observed = system_observed or trusted_system_probe(sample, probe)
                 if reachable and category != 'ok':
                     qualified_responses.add(category)
@@ -575,6 +598,9 @@ def assess_session(samples, events):
                 triggers.append(dict(timestamp=sample.get('timestamp'), changes=changes))
         states.append(state)
     pattern, title, level, explanation = _session_pattern(states)
+    if pattern == 'recovered' and not _rechecked(failed_paths, successful):
+        pattern, title, level = 'insufficient', '原失败路径尚未全部验证', 'warn'
+        explanation = '最近一轮未在所有原失败网址和相同路径上完成 HTTP 2xx 请求，无法确认恢复。'
     scope, scope_explanation = _session_scope(failed_targets, compared_routes, failed_rounds, all_failed_rounds)
     if system_observed:
         explanation += '已确认系统代理的网址按系统代理路径判断。'
@@ -597,3 +623,152 @@ def assess_session(samples, events):
                 scope=scope, scope_explanation=scope_explanation,
                 targets={key: _target_stats(rows) for key, rows in observations.items()},
                 triggers=triggers, notes=_session_notes(samples, events))
+
+
+def _error_kind(error):
+    for kind, pattern in [('429', r'(?<!\d)429(?!\d)|限流|too many requests'),
+                          ('407', r'(?<!\d)407(?!\d)|代理认证'),
+                          ('402', r'(?<!\d)402(?!\d)'),
+                          ('403', r'(?<!\d)403(?!\d)|forbidden|拒绝访问'),
+                          ('401', r'(?<!\d)401(?!\d)|unauthorized|登录过期|认证失败'),
+                          ('timeout', r'timed?\s*out|超时')]:
+        if re.search(pattern, str(error), re.I):
+            return kind
+    return ''
+
+
+def reproduction_rows(attempt, target):
+    """Keep comparison probes separate from evidence for the original request."""
+    for sample in attempt.get('samples') or []:
+        for p in sample.get('probes') or []:
+            if not p.get('target') or not p.get('route'):
+                continue
+            category, reachable = probe_outcome(p, sample.get('evidence') or [])
+            role = '服务' if p['target'] == target else '参照'
+            if comparison_only(sample, p):
+                role += '对照'
+            yield (sample, p, role, category, reachable)
+
+
+def assess_reproduction(reproduction):
+    attempts = reproduction.get('attempts') or []
+    latest = attempts[-1] if attempts else {}
+    outcome = latest.get('outcome')
+    target = latest.get('target', reproduction.get('target'))
+    identity = ('app', 'operation', 'target')
+    comparable = [a for a in attempts if all(a.get(k, reproduction.get(k)) ==
+                   latest.get(k, reproduction.get(k)) for k in identity)]
+    failed, passed = set(), set()
+    for attempt in comparable:
+        if attempt.get('outcome') in ('cancelled', 'timeout'):
+            continue
+        for sample, p, role, category, reachable in reproduction_rows(attempt, target):
+            if role != '服务':
+                continue
+            if not reachable:
+                failed.add(_path_key(sample, p))
+            if attempt is latest and sample is attempt['samples'][-1] and _success(p, category):
+                passed.add(_path_key(sample, p))
+    recovered = _rechecked(failed, passed)
+    rows = list(reproduction_rows(latest, target))
+    service = [r for r in rows if r[2] == '服务']
+    focus = [r for r in service if r[0].get('phase') == 'during'] or service
+    categories = {r[3] for r in focus}
+    error = _error_kind(latest.get('error'))
+    codes = {str(r[1].get('http_code')) for r in focus}
+    codes.update(str(r[1].get('http_code')) for r in service if r[0] is latest['samples'][-1])
+    auth = next((kind for kind in ('407', '429', '401', '403', '402') if kind in codes), '')
+    kind = auth if error == 'timeout' and auth else error or auth
+    details = []
+    if outcome == 'timeout':
+        details.append('复现已超时，未收到操作结果。')
+    elif outcome == 'cancelled':
+        details.append('本次复现已取消。')
+    samples = latest.get('samples') or []
+    if reproduction.get('status') in ('completed', 'timeout', 'cancelled') and latest.get('app'):
+        phases = {s.get('phase') for s in samples}
+        missing = [label for phase, label in [('before', '操作前'), ('during', '操作中'), ('after', '操作后')]
+                   if phase not in phases]
+        if missing:
+            details.append('未采到' + '、'.join(missing) + '的数据。')
+    unavailable = [label for key, label in [('proxy', '系统代理'), ('dns', 'DNS 解析器'),
+                   ('route4', 'IPv4 默认路由'), ('route6', 'IPv6 默认路由')]
+                   if any(key in s.get('unavailable', []) for s in samples)]
+    if unavailable:
+        details.append('复现期间未能完整读取' + '、'.join(unavailable) + '。')
+    if reproduction.get('references') == []:
+        details.append('本轮检查没有其他站点可作参照。')
+    if len(comparable) > 1:
+        details.append(f'同一操作和目标共尝试 {len(comparable)} 次，其中 {sum(a.get("outcome") == "failure" for a in comparable)} 次反馈失败。')
+    snapshots = [s.get('fingerprint') or {} for s in latest.get('samples') or []]
+    changes = [key for key in ('系统代理', 'DNS 解析器', 'IPv4 默认路由', 'IPv6 默认路由')
+               if any(key in a and key in b and a[key] != b[key] for a, b in zip(snapshots, snapshots[1:]))]
+    if changes:
+        details.append('复现期间' + '、'.join(changes) + '发生变化，尚无法确认影响。')
+    if latest.get('change'):
+        details.append('已记录用户调整，无法据此确认因果。')
+    if service:
+        for phase, label in [('before', '操作前'), ('during', '操作中'), ('after', '操作后')]:
+            readings = [r for r in service if r[0].get('phase') == phase]
+            if readings:
+                count = sum(_success(r[1], r[3]) for r in readings)
+                details.append(f'{label}服务请求成功 {count}/{len(readings)}。')
+    if recovered:
+        details.append('原失败网址在相同路径上已完成 HTTP 2xx 请求。')
+    elif not service:
+        details.append('没有对应服务网址的探测结果。')
+    elif auth:
+        details.append(f'服务探测收到 HTTP {auth}，未验证实际访问权限。')
+    elif all(_success(r[1], r[3]) for r in service):
+        details.append('服务网址探测成功，无法据此判断 App 内的操作。')
+    elif any(not r[4] for r in service):
+        details.append('服务网址探测出现失败。')
+    else:
+        details.append('服务网址有响应，尚未验证完整访问。')
+    if outcome == 'success':
+        status, title = 'confirmed_recovered', '用户确认原操作已成功'
+        step = '保留当前设置，若再次失败请记录当时的操作和时间。'
+    else:
+        if outcome == 'failure':
+            status, title = 'failed', '用户反馈原操作仍失败'
+        elif outcome == 'occasional':
+            status, title = 'occasional', '用户反馈问题偶发'
+        elif recovered and outcome not in ('timeout', 'cancelled'):
+            status, title = 'probe_recovered', '仅网址探测恢复，原操作尚未确认'
+        else:
+            status, title = 'unverified', '原操作尚未验证'
+        steps = {
+            '401': '在原 App 核对当前账号的登录状态。',
+            '402': '在原 App 核对服务提示和账号可用额度。',
+            '403': '核对当前账号是否有权执行该操作。',
+            '407': '在代理客户端核对代理认证状态。',
+            '429': '按服务提示的等待时间暂停重试，之后只复试一次。',
+        }
+        proxy_split = any(trusted_system_probe(s, p) and not reachable and any(
+            other is s and role == '服务对照' and _success(q, category)
+            for other, q, role, category, _ in rows) for s, p, _, _, reachable in focus)
+        if kind in steps:
+            if error == kind:
+                details.append('用户报错包含认证、访问限制或限流线索。')
+            step = steps[kind]
+        elif proxy_split:
+            details.append('同轮系统代理路径失败，未指定代理的对照成功。')
+            step = '核对系统代理端口是否与本机代理客户端的监听端口一致。'
+        elif recovered:
+            step = '保持当前设置，在原 App 复试同一操作并记录结果。'
+        elif any(not r[4] for r in focus) and any(
+                ref is s and role == '参照' and _success(q, cat) and _path_key(ref, q)[1:] == _path_key(s, p)[1:]
+                for s, p, _, _, ok in focus if not ok for ref, q, role, cat, _ in rows):
+            details.append('同轮相同路径有参照网站成功。')
+            step = '在同一网络用浏览器打开该服务网址，对比 App 的结果。'
+        elif any(not r[4] and trusted_system_probe(r[0], r[1]) for r in focus):
+            step = '核对系统代理地址和端口与代理客户端的实际设置是否一致。'
+        elif error == 'timeout' or categories & {'timeout', 'body_timeout'}:
+            step = '记录原操作等待多久后超时，与网址探测的 6 秒时限对照。'
+        elif not target:
+            step = '补充出问题的服务网址后复试，参照网站无法代替该服务。'
+        elif outcome == 'failure' and service and all(_success(r[1], r[3]) for r in service):
+            step = '在原 App 查看这次失败的具体错误码。'
+        else:
+            step = '保持当前设置，在原 App 复试同一操作并记录结果。'
+    return dict(status=status, title=title, explanation=''.join(details), next_step=step)

@@ -111,6 +111,10 @@ def make_server(manager, port=0):
                 if route == '/api/collect':
                     save_prefs = data.pop('save_prefs', True)
                     manager.collect(data, save_prefs=save_prefs)
+                elif route == '/api/reproduction/start':
+                    manager.start_reproduction(data)
+                elif route == '/api/reproduction/finish':
+                    manager.finish_reproduction(data)
                 elif route == '/api/start':
                     manager.start(data)
                 elif route == '/api/stop':

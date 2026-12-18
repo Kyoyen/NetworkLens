@@ -57,6 +57,35 @@ https://chatgpt.com/</textarea>
 </section>
 <div id="sample-context" class="notice hidden"><span id="sample-position"></span><button id="latest-sample" class="text-button">查看最新一次</button></div>
 <div id="overview-results" class="hidden">
+  <section id="replay" class="hidden" aria-labelledby="replay-title">
+    <div class="replay-row">
+      <h2 id="replay-title" role="status">原来的问题解决了吗？</h2>
+      <select id="replay-picker" aria-label="查看此前的复现记录" hidden></select>
+      <div id="replay-quick" class="replay-row">
+        <button data-outcome="success">已恢复</button>
+        <button id="replay-open">仍失败，帮我定位</button>
+        <button data-outcome="occasional">偶尔发生</button>
+      </div>
+    </div>
+    <p id="replay-context"></p>
+    <p id="replay-explanation"></p>
+    <p id="replay-next"></p>
+    <div id="replay-active" hidden>
+      <div class="replay-row"><progress id="replay-progress" max="60" aria-label="复现已用时间"></progress><span id="replay-clock"></span></div>
+      <div class="replay-row">
+        <button data-outcome="success">操作成功</button>
+        <input id="replay-error" maxlength="500" placeholder="失败时可填错误码或简短提示" aria-label="错误信息（选填）" autocomplete="off">
+        <button data-outcome="failure">操作失败</button>
+        <button data-outcome="cancelled" class="text-button">取消复现</button>
+      </div>
+      <p id="replay-warning" class="input-error hidden" role="alert"></p>
+    </div>
+    <div id="replay-evidence"></div>
+    <div class="replay-row">
+      <button id="replay-again" hidden>再次验证</button>
+      <button id="replay-watch" hidden>去持续观察</button>
+    </div>
+  </section>
   <div id="snapshot-guidance" class="snapshot-guidance hidden"><p id="snapshot-note"></p><button type="button" id="snapshot-observe" class="text-button">查看持续观察</button></div>
   <dl id="system-kpi-ribbon" aria-label="系统与代理状态速览"></dl>
   <div class="diagnostic-grid">
@@ -155,6 +184,23 @@ https://chatgpt.com/</textarea>
 </div></div></div></section>
 <section id="view-guide" class="view hidden"><div class="page-intro"><div class="eyebrow">帮助与排查</div><h1>帮助与排查（常见 QA）</h1><p>搜索现象、错误码或设置名称，查阅离线排查方法。</p></div><div class="search-bar help-search"><span data-icon="search"></span><label class="sr-only" for="help-search">搜索帮助</label><input id="help-search" type="search" placeholder="例如：网页能打开，App 却连不上"><button id="help-clear" class="text-button hidden">清除</button></div><div id="help-suggestions" class="help-suggestions"><button data-help-query="App">网页能开，App 失败</button><button data-help-query="代理">代理设置</button><button data-help-query="curl 28">连接超时</button><button data-help-query="隐私">分享隐私</button></div><div id="help-categories" class="filter-chips" aria-label="帮助分类"></div><div class="section-heading"><h2 id="help-results-label">常见问题</h2><span id="help-count"></span></div><div id="guide-topics" class="guide-topics"></div></section>
 </main></div>
+<dialog id="replay-dialog" aria-labelledby="replay-heading">
+  <div class="dialog-heading"><h2 id="replay-heading">故障复现与对照诊断</h2><button data-close="replay-dialog">关闭</button></div>
+  <form id="replay-form" autocomplete="off">
+    <div class="dialog-body">
+      <p>开始后等提示，再回到 App 重做原操作，60 秒内回来反馈。工具只读网络设置，无法读取 App 内的操作结果。</p>
+      <label>App<input id="replay-app" required maxlength="100" placeholder="例如 Chrome"></label>
+      <label>要重复的操作<input id="replay-operation" required maxlength="200" placeholder="例如 登录网页版邮箱"></label>
+      <label>故障现象（选填）<input id="replay-symptom" maxlength="500" placeholder="例如 点击后一直转圈"></label>
+      <label>服务地址（选填）<input id="replay-target" maxlength="512" placeholder="https://example.com/" spellcheck="false"></label>
+      <p class="field-help">填写后会访问该服务，并从最近一次实际检查中选取另一台主机作参照。留空时只探测上次检查过的最多两个不同主机，无法验证相关服务。</p>
+      <label id="replay-change-label">上次之后做了什么调整（选填）<input id="replay-change" maxlength="500" placeholder="例如 切换到手机热点"></label>
+      <p class="field-help">记录保存在本机。请勿填入密码、Cookie、令牌、订阅链接或带参数的网址。</p>
+      <p id="replay-validation" class="input-error hidden" role="alert"></p>
+    </div>
+    <div class="dialog-footer"><button id="replay-submit">开始 60 秒复现</button></div>
+  </form>
+</dialog>
 <dialog id="settings" aria-labelledby="settings-title"><div class="dialog-heading"><h2 id="settings-title">检查说明</h2><button class="dialog-close" data-close="settings" aria-label="关闭设置">关闭</button></div><div class="dialog-body"><p class="description">目标网址和代理地址在“当前检查”页直接修改。点击“保存设置”后，下次打开会恢复所选设置。观察期间请先停止，再修改。</p><h3>填写网址</h3><p class="description">填写以 http:// 或 https:// 开头的网址。请移除 ? 后面的参数和 # 后面的内容，例如填写 https://chatgpt.com/。</p><h3>选择对照代理</h3><p class="description">默认跟随系统代理。需要比较其他端口时，在“当前检查”选择已识别的监听端口或填写代理软件显示的地址。</p><p id="settings-error" class="notice error hidden" role="alert"></p><div class="observation-controls hidden" aria-hidden="true"><label>检查间隔 <select id="interval"><option value="15">15 秒</option><option value="30" selected>30 秒</option><option value="60">60 秒</option></select></label><label>观察时长 <select id="duration"><option value="300">5 分钟</option><option value="600" selected>10 分钟</option><option value="1800">30 分钟</option><option value="3600">60 分钟</option></select></label></div><label class="check-label"><input type="checkbox" id="include-logs"><span>附带最近 5 分钟系统网络日志</span></label><p class="field-help">日志用于查看最近 5 分钟的系统网络事件。读取结果和权限错误会保存在“原始信息”；日志中可能包含网络名称和地址。</p></div><div class="dialog-footer"><button id="settings-done">保存设置</button></div></dialog>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="/app.js"></script>

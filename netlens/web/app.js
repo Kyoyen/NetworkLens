@@ -259,7 +259,155 @@
       if(input.disabled)$('target-bulk-toggle').focus();else input.focus();
     }catch(e){markQuickError(e);}
   }
+  function replayBusy(session){
+    return ['running','finishing'].includes(session?.reproduction?.status);
+  }
+  function replayHost(url){
+    try{return replayText(new URL(url).host);}catch(_){return '';}
+  }
+  function replayScope(item){
+    if(!item?.app)return '';
+    const service=item.target?'服务 · '+replayText(item.target):'未填写服务地址，无法验证相关服务';
+    if(!Array.isArray(item.references))return service;
+    const refs=item.references.map(replayHost).filter(Boolean);
+    return service+'　'+(refs.length?'本轮参照 · '+refs.join('、'):'本轮无其他参照');
+  }
+  function replayText(value){
+    return value&&containsCredentials(value)?'已隐藏疑似凭据':value;
+  }
+  function replayEvidence(item){
+    const labels={pending:'未反馈',success:'操作成功',failure:'操作失败',timeout:'超时未反馈',cancelled:'已取消',occasional:'偶尔发生'};
+    const attempts=list(item?.attempts);
+    return attempts.map((attempt,index)=>{
+      const row=el('article');
+      row.append(el('strong','',[
+        '第 '+(index+1)+' 次',time(attempt.started,true),'本人反馈 · '+(labels[attempt.outcome]||'未记录'),
+        replayText(attempt.error),attempt.change&&'调整 · '+replayText(attempt.change),
+      ].filter(Boolean).join('　')));
+      const samples=list(attempt.samples);
+      if(samples.length){
+        const grid=el('div','replay-samples');
+        for(const [phase,label] of [['before','开始前'],['during','期间'],['after','结束后']]){
+          const group=el('section'),points=samples.filter(s=>s.phase===phase);
+          group.append(el('strong','',label));
+          if(!points.length)group.append(el('small','','暂无样本'));
+          for(const point of points){
+            group.append(el('small','',time(point.timestamp)));
+            if(!list(point.probes).length)group.append(el('p','','未取得网站结果'));
+            for(const probe of list(point.probes)){
+              const role=item.target&&probe.target===item.target?'服务':'参照';
+              const host=replayHost(probe.target);
+              const line=el('p','',role+' '+host);
+              line.append(el('small','',probeRouteLabel(probe,point.probes)+' · '+probeOutcome(probe,point)));
+              group.append(line);
+            }
+          }
+          grid.append(group);
+        }
+        row.append(grid);
+      }
+      return row;
+    }).reverse();
+  }
+  let replayKey='', replayAttempt='', replayHistoryKey='';
+  function renderReplay(){
+    const source=data(),past=list(source.reproduction_history).slice().reverse();
+    const historyKey=JSON.stringify([shareSource(),selectedSession,past.map(c=>c.started)]);
+    const picker=$('replay-picker');
+    if(historyKey!==replayHistoryKey){
+      replayHistoryKey=historyKey;
+      picker.replaceChildren(el('option','','当前记录'));
+      past.forEach(c=>picker.append(el('option','',time(c.started,true)+' · '+(replayText(c.app)||'问题反馈'))));
+    }
+    const archived=past[picker.selectedIndex-1],item=archived||source.reproduction;
+    const readonly=!!(selectedSession||archived),active=replayBusy(source)&&!archived;
+    const running=active&&item.status==='running',locked=pending||state.busy||state.monitoring;
+    const attempt=list(item?.attempts).at(-1),assessment=item?.assessment;
+    const issues=list(sample()?.assessment?.issues);
+    const answered=attempt?.outcome==='success';
+    $('assessment-section').hidden=answered&&issues.length>0&&issues.every(i=>['app_check','app_proxy_hint'].includes(i.id));
+    $('snapshot-guidance').hidden=answered;
+    const visible=!!sample()&&(item||past.length||!readonly&&!state.monitoring);
+    $('replay').classList.toggle('hidden',!visible);
+    picker.hidden=!past.length||replayBusy(source)&&!selectedSession;
+    $('replay-quick').hidden=readonly||!!item||state.monitoring;
+    $('replay-again').hidden=readonly||!item||active;
+    $('replay-watch').hidden=readonly||attempt?.outcome!=='occasional';
+    $('replay-active').hidden=readonly||!running;
+    $('replay-submit').disabled=!!(readonly||locked);
+    $('replay').querySelectorAll('button').forEach(b=>b.disabled=!!(readonly||pending||(!running&&locked)));
+    if(replayAttempt!==item?.started){
+      replayAttempt=item?.started;
+      $('replay-error').value='';
+      showInputError('replay-warning','');
+    }
+    if(!visible)return;
+    const ready=list(attempt?.samples).some(s=>s.phase==='before');
+    let title=assessment?.title||(readonly?'本次检查没有复现记录':'原来的问题解决了吗？');
+    if(active&&!readonly)title=running?(ready?'请回到 App 重做一次操作，再回来反馈':'正在采集操作前的网络状态，请稍候'):'正在采集结束后的网络状态';
+    if(item?.status==='timeout')title='复现超时 · '+title;
+    if(item?.status==='cancelled')title='复现已取消 · '+title;
+    if(readonly)title='历史复现 · 只读　'+title;
+    if($('replay-title').textContent!==title)$('replay-title').textContent=title;
+    $('replay-context').textContent=[item?.app,item?.operation,item?.symptom].filter(Boolean).map(replayText).concat(replayScope(item)).filter(Boolean).join(' · ');
+    $('replay-explanation').textContent=active?'网站探测无法确认 App 内的操作结果。':assessment?.explanation||'';
+    $('replay-next').textContent=!active&&assessment?.next_step?'下一项验证 · '+assessment.next_step:'';
+    if(running){
+      const seconds=item.remaining_seconds;
+      $('replay-progress').value=60-seconds;
+      $('replay-clock').textContent='剩余 '+seconds+' 秒';
+      if(containsCredentials($('replay-error').value))$('replay').querySelector('[data-outcome="failure"]').disabled=true;
+    }
+    const key=JSON.stringify([item?.started,item?.status,item?.attempts]);
+    if(key!==replayKey){
+      replayKey=key;
+      $('replay-evidence').replaceChildren(...replayEvidence(item));
+    }
+  }
+  function openReplay(){
+    const item=state.reproduction;
+    for(const name of ['app','operation','symptom','target'])$('replay-'+name).value=item?.[name]||'';
+    $('replay-change').value='';
+    $('replay-change-label').hidden=!item?.app;
+    showInputError('replay-validation','');
+    showDialog('replay-dialog');
+  }
+  async function submitReplay(event){
+    event.preventDefault();
+    if(selectedSession||pending||state.busy||state.monitoring)return;
+    const fields=['app','operation','symptom','target','change'];
+    const body=Object.fromEntries(fields.map(k=>[k,$('replay-'+k).value.trim()]));
+    if(Object.values(body).some(containsCredentials))return showInputError('replay-validation',credentialWarning);
+    if(!body.app||!body.operation)return showInputError('replay-validation','请填写 App 和操作。');
+    if(body.target){
+      try{validateSettings({targets:body.target});
+        if(/[{}\[\]]/.test(new URL(body.target).pathname)||/[{}]/.test(body.target))return showInputError('replay-validation','服务地址只允许单个路径，请移除花括号和方括号。');
+      }
+      catch(_){return showInputError('replay-validation','请填写完整的 HTTP 或 HTTPS 地址，去掉账号、参数和片段。');}
+    }
+    invalidateShare();
+    if(await action('/api/reproduction/start',body))closeDialog('replay-dialog');
+    else showInputError('replay-validation',$('error-banner').textContent);
+  }
+  async function finishReplay(outcome){
+    if(selectedSession||pending||state.monitoring||state.busy&&state.reproduction?.status!=='running')return;
+    const error=outcome==='failure'?$('replay-error').value.trim():'';
+    if(containsCredentials(error))return showInputError('replay-warning',credentialWarning);
+    invalidateShare();
+    await action('/api/reproduction/finish',{outcome,error});
+  }
+  $('replay-picker').addEventListener('change',renderReplay);
+  $('replay-open').addEventListener('click',openReplay);
+  $('replay-again').addEventListener('click',openReplay);
+  $('replay-watch').addEventListener('click',()=>{view('timeline');renderControls();});
+  $('replay-form').addEventListener('submit',submitReplay);
+  $('replay-error').addEventListener('input',()=>{
+    showInputError('replay-warning',containsCredentials($('replay-error').value)?credentialWarning:'');
+    renderReplay();
+  });
+  document.querySelectorAll('[data-outcome]').forEach(b=>b.addEventListener('click',()=>finishReplay(b.dataset.outcome)));
   function renderControls(){
+    renderReplay();
     const busy=pending||state.busy,waitingPrefs=!prefsInitialized,current=sample(),hasSamples=!!current,live=!selectedSession,running=live&&!!state.monitoring;
     const assessment=current?.assessment,observed=list(data()?.events).some(e=>e.title==='开始观察'),finished=observed&&!running,settling=live&&state.busy&&!state.monitoring&&observed;
     $('include-logs').disabled=busy||!!state.monitoring;
@@ -294,7 +442,7 @@
     ['export-toggle','workspace-export','result-share'].forEach(id=>$(id).disabled=!hasSamples);$('result-share').classList.toggle('hidden',!hasSamples);
     $('workspace-export').classList.toggle('hidden',!hasSamples||['share','overview'].includes(currentView));$('monitor-dot').classList.toggle('hidden',!state.monitoring);
     $('progress-track').classList.toggle('hidden',!busy);
-    const runDescription=running?`持续观察中，每 ${state.interval||30} 秒检查一次。`:busy&&live?'正在读取 Mac 网络设置并访问所填网址，通常约 20 秒完成。':'';
+    const runDescription=live&&replayBusy(state)?(state.reproduction.status==='running'?'正在复现，请在下方记录操作结果。':'正在完成复现对照。'):running?`持续观察中，每 ${state.interval||30} 秒检查一次。`:busy&&live?'正在读取 Mac 网络设置并访问所填网址，通常约 20 秒完成。':'';
     if($('run-description').textContent!==runDescription)$('run-description').textContent=runDescription;
     $('history-banner').classList.toggle('hidden',!selectedSession||currentView==='history'||currentView==='guide');
     $('history-context').textContent=current?`历史检查 · ${time(current.timestamp,true)}`:'正在查看历史记录。';$('return-live').textContent=state.monitoring?'查看实时观察':'回到实时检查';$('background-observation').classList.toggle('hidden',!state.monitoring||currentView==='timeline'&&live);$('background-observation-text').textContent=`后台正在观察，每 ${state.interval||30} 秒检查一次。`;const samples=list(data()?.samples),older=selectedSample>=0&&selectedSample<samples.length-1;$('sample-context').classList.toggle('hidden',!older);$('sample-position').textContent=older?`正在查看第 ${selectedSample+1} / ${samples.length} 次结果`:'';$('observation-summary').textContent=`共完成 ${samples.length} 次检查，其中 ${samples.filter(s=>['warn','error'].includes(s.assessment?.level||s.summary?.level)).length} 次需查看。`;
@@ -749,7 +897,7 @@
     const decoded=value.replace(/(?:%[\da-f]{2})+/gi,encoded=>{
       try{return decodeURIComponent(encoded);}catch(_){return encoded.replace(/%[\da-f]{2}/gi,byte=>String.fromCharCode(parseInt(byte.slice(1),16)));}
     });
-    return [value,decoded].some(text=>credentials.test(text)||tokens.test(text));
+    return [value,decoded].some(text=>credentials.test(text)||tokens.test(text)||/(?:密码|密钥|令牌|口令|验证码|订阅链接|token|cookie|secret|password)\s*[:：=]/i.test(text));
   }
   const credentialWarning='请移除凭据、密钥或订阅链接，只填写必要的文字。';
   function showInputError(id,message){
@@ -940,7 +1088,7 @@
   function evidenceMatches(e,query,onlyProblems){const searchable=[e.label,e.id,Array.isArray(e.command)?e.command.join(' '):e.command,e.output,e.error].join(' ').toLowerCase();return (!query||searchable.includes(query.toLowerCase()))&&(!onlyProblems||e.status!=='ok'||Number(e.returncode)>0);}
   function renderEvidence(items){const root=$('evidence'),all=list(items),query=$('evidence-search').value.trim(),onlyProblems=$('evidence-problems').checked;root.replaceChildren();$('evidence-clear').classList.toggle('hidden',!query&&!onlyProblems);const category=$('evidence-category').value;const filtered=all.filter(e=>evidenceMatches(e,query,onlyProblems)&&(category==='all'||evidenceCategory(e)===category));$('evidence-count').textContent=`${filtered.length} / ${all.length} 项`;if(!filtered.length){root.append(empty(all.length?'没有匹配的原始信息。清除搜索和筛选可查看全部项目。':'完成一次检查后，这里会显示系统命令和原始输出。'));return;}filtered.forEach(e=>{const d=el('article','evidence-item'),sum=el('h3','evidence-heading',e.label||e.id);sum.append(el('span',`evidence-status ${e.status}`,`${levelText[e.status]||e.status||'未知'}${Number.isFinite(e.duration_ms)?` · ${Math.round(e.duration_ms)} ms`:''}`));const meta=el('div','evidence-meta',`命令：${Array.isArray(e.command)?e.command.join(' '):e.command||'程序内读取，无系统命令'}`),pre=el('pre','',`${e.output||'（没有标准输出）'}${e.error?`\n\n错误 / 限制：\n${e.error}`:''}`);const copy=el('button','text-button','复制本机命令与输出');copy.title='含本机敏感信息，仅供本机核对；对外分享请使用预览';copy.addEventListener('click',()=>copyToolText(`${meta.textContent}\n${pre.textContent}`,'已复制本机原文，可能包含私人信息。对外分享请使用“搜索与求助”预览。'));d.append(sum,meta,pre,copy);root.append(d);});}
   function render(force=false){renderControls();renderSessions();const current=sample(),samples=list(data()?.samples),events=list(data()?.events);const key=JSON.stringify([selectedSession,selectedSample,samples.length,current?.timestamp,events.length,state.error]);if(!force&&key===lastRenderKey)return;lastRenderKey=key;$('sample-time').textContent=current?`${selectedSample>=0?'选中检查 · ':''}${time(current.timestamp,true)}${Number.isFinite(current.duration_ms)?` · 耗时 ${(current.duration_ms/1000).toFixed(1)} 秒`:''}`:'';$('evidence-time').textContent=current?time(current.timestamp,true):'';renderFacts(current?.facts);renderProbes(current?.probes);renderFindings(current?.findings);renderHeroTargets(current);renderAssessment(current);renderRepairs(current);renderSessionConclusion(data()?.session_assessment, samples.length);renderTimeline(events,samples);renderEvidence(current?.evidence);renderProxyRuntime(current?.proxy_runtime);}
-  async function refresh(){if(quitting)return;if(refreshing)return refreshing;clearTimeout(pollTimer);refreshing=(async()=>{try{const next=await api('/api/state');if(!next||typeof next!=='object')throw new Error('本地工具返回了空状态。');state=next;restorePrefs(state.prefs);$('connection-status').textContent='';error(state.error||'');render();}catch(e){error(`无法读取本地工具：${e.message} 已有结果仍可查看；如果工具已退出，请重新启动。`);$('connection-status').textContent='本地连接中断';}finally{refreshing=null;if(!quitting)pollTimer=setTimeout(refresh,2000);}})();return refreshing;}
+  async function refresh(){if(quitting)return;if(refreshing)return refreshing;clearTimeout(pollTimer);refreshing=(async()=>{try{const next=await api('/api/state');if(!next||typeof next!=='object')throw new Error('本地工具返回了空状态。');if(!selectedSession&&(sharePreview||shareGenerating)&&JSON.stringify(state.reproduction)!==JSON.stringify(next.reproduction))invalidateShare();state=next;restorePrefs(state.prefs);$('connection-status').textContent='';error(state.error||'');render();}catch(e){error(`无法读取本地工具：${e.message} 已有结果仍可查看；如果工具已退出，请重新启动。`);$('connection-status').textContent='本地连接中断';}finally{refreshing=null;if(!quitting)pollTimer=setTimeout(refresh,2000);}})();return refreshing;}
   async function action(path,body,message,afterSuccess){
     if(pending)return false;
     const from=currentView;pending=true;renderControls();renderSessions();
@@ -988,9 +1136,9 @@
     showInputError('share-context-error',invalidContext?credentialWarning:'');
     $('share-proxy-details-hint').textContent=$('share-proxy-details').checked?'保留节点原名，分享清理后的规则文字。域名按上方选项处理':'关闭时用节点代号，隐藏手动规则文字';
     $('share-personal-warning').classList.toggle('hidden',!$('share-domains').checked||!$('share-proxy-details').checked);
-    $('share-refresh').disabled=invalidContext||pending||shareGenerating;
-    $('share-generate').disabled=!count||invalidContext||pending||shareGenerating;$('share-generate').textContent=shareGenerating?'正在生成…':ready?'重新生成':'生成求助资料';
-    $('share-pending').textContent=shareGenerating?'仅在本机处理，正在隐藏身份信息。':ready?'修改后请重新生成。':'仅在本机处理，不会自动发送。';
+    $('share-refresh').disabled=replayBusy(data())||invalidContext||pending||shareGenerating;
+    $('share-generate').disabled=replayBusy(data())||!count||invalidContext||pending||shareGenerating;$('share-generate').textContent=shareGenerating?'正在生成…':ready?'重新生成':'生成求助资料';
+    $('share-pending').textContent=replayBusy(data())?'复现结束后，请重新生成并核对预览。':shareGenerating?'仅在本机处理，正在隐藏身份信息。':ready?'修改后请重新生成。':'仅在本机处理，不会自动发送。';
     $('copy-search').disabled=!shareActionAllowed(sharePreview,reviewed,'search');
     ['copy-ai','export-ai','copy-summary','copy-agent','export-zip','export-html','export-md'].forEach(id=>$(id).disabled=!shareActionAllowed(sharePreview,reviewed,'support')||(id.startsWith('export-')&&shareDownloading));
     $('share-review-required').classList.toggle('hidden',reviewed);
@@ -1000,7 +1148,7 @@
   }
   function openShare(){view('share');renderControls();}
   async function generateShare(){
-    if(shareGenerating||pending||containsCredentials($('share-context').value))return;invalidateShare();const request=++shareGeneration,session=shareSource();
+    if(replayBusy(data())||shareGenerating||pending||containsCredentials($('share-context').value))return;invalidateShare();const request=++shareGeneration,session=shareSource();
     shareGenerating=true;$('share-error').classList.add('hidden');renderShareControls();
     try {
       const result=await api('/api/share-preview',{session,options:shareOptions()});

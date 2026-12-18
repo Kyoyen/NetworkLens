@@ -72,6 +72,22 @@ class ShareTests(unittest.TestCase):
             with zipfile.ZipFile(path) as z:
                 return {name: z.read(name).decode() for name in z.namelist()}
 
+    def test_opted_in_chinese_notes_and_logs_hide_credentials(self):
+        data = fixture()
+        lines = ('失败Bearer SYNTH_BEARER', '授权 Basic ZmFrZV9vbmx5', '密码：SYNTH_PASS',
+                 'Authorization：SYNTH_AUTH', '见 /Users/Example/Desktop/SYNTH_FILE')
+        data['events'][0].update(title='故障备注', detail='复现标记 ' + '\n'.join(lines))
+        data['samples'][0]['evidence'][0]['output'] = '日志标记 ' + '\n'.join(lines)
+        options = dict(include_domains=True, include_notes=True, include_raw=True)
+        files = self.archive(data, options)
+        for marker in ('复现标记', '日志标记'):
+            self.assertIn(marker, files['evidence.json'])
+        for secret in ('SYNTH_', 'ZmFrZV9vbmx5'):
+            self.assertNotIn(secret, '\n'.join(files.values()))
+        for line in lines[:-1]:
+            with self.assertRaises(ValueError):
+                share_preview(data, dict(context=line))
+
     def test_default_does_not_leak_identifiers_or_raw_text(self):
         files = self.archive(fixture())
         text = '\n'.join(files.values())

@@ -621,3 +621,48 @@ def collect(targets=None, extra_proxy='', include_logs=False):
     sample['summary'] = {key: sample['assessment'][key] for key in ('title', 'level')}
     sample['summary']['detail'] = sample['assessment']['explanation']
     return sample
+
+
+def collect_reproduction(target, phase, references=()):
+    """只取路由、解析器和两站的实际响应，不读取进程、日志或代理控制器。"""
+    timestamp = datetime.now().astimezone().isoformat(timespec='milliseconds')
+    targets = ([target] if target else []) + list(references)
+    commands = [
+        _SYSTEM_PROXY,
+        ('dns', '系统 DNS 解析器', ['/usr/sbin/scutil', '--dns']),
+        ('route4', 'IPv4 默认路由', ['/sbin/route', '-n', 'get', 'default']),
+        ('route6', 'IPv6 默认路由', ['/sbin/route', '-n', 'get', '-inet6', 'default']),
+    ]
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = pool.map(lambda item: run_command(item, timeout=1), commands)
+        outputs = {ev['id']: ev['output'] for ev in results if ev['status'] == 'ok'}
+        fingerprint = {}
+        fields = parse_proxy(outputs.get('proxy', ''))
+        if 'proxy' in outputs:
+            # PAC 地址、用户和绕过域名仅用于本轮判断，不落盘。
+            fingerprint['系统代理'] = {k: v for k, v in fields.items()
+                                     if k.endswith(('Enable', 'Port', 'Proxy'))}
+        for key, title in [('route4', 'IPv4 默认路由'), ('route6', 'IPv6 默认路由')]:
+            if key in outputs:
+                fingerprint[title] = parse_route(outputs[key])
+        if 'dns' in outputs:
+            fingerprint['DNS 解析器'] = list(dict.fromkeys(
+                re.findall(r'nameserver\[\d+\]\s*:\s*(\S+)', outputs['dns'])))
+
+        jobs = [(url, system_proxy_for_target(fields, url)) for url in targets]
+        if target and jobs[0][1]:
+            jobs.insert(1, (target, ''))
+
+        def check(job):
+            url, address = job
+            route = 'explicit_proxy' if address else 'no_explicit_proxy'
+            result, _ = probe(url, address, route)
+            result.update(role='target' if url == target else 'reference',
+                          proxy_source='system' if address else 'none',
+                          proxy_address=address, system_proxy_for_target=bool(address))
+            return result
+
+        probes = list(pool.map(check, jobs))
+    unavailable = [key for key, _, _ in commands if key not in outputs]
+    return dict(timestamp=timestamp, phase=phase, probes=probes, fingerprint=fingerprint,
+                unavailable=unavailable)

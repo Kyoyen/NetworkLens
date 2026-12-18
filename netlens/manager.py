@@ -11,7 +11,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
-from .collector import DEFAULT_TARGETS, MAX_TARGETS, PROBE_FINDING_TITLES, detect_local_proxies, probe_findings
+from . import reproduction as replay
+from .collector import collect_reproduction, DEFAULT_TARGETS, MAX_TARGETS, PROBE_FINDING_TITLES, detect_local_proxies, probe_findings
 from .diagnosis import annotate_system_paths, assess, assess_session, describe_change
 from .remedies import remedies
 from .report import export_report, reject_credentials, validate_manual_proxy
@@ -51,6 +52,8 @@ def present_history(result):
     samples = result.get('samples', [])
     session = assess_session(samples, result.get('events', []))
     history = {k: copy.deepcopy(v) for k, v in result.items() if k != 'samples'}
+    history['reproduction'] = replay.present(history.get('reproduction'), history.pop('_deadline', None))
+    history['reproduction_history'] = [replay.present(case) for case in history.get('reproduction_history', [])]
     return {**history, 'samples': _present_samples(samples, session), 'session_assessment': session}
 
 
@@ -91,6 +94,9 @@ class Manager:
         self.session_id = datetime.now().strftime('%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
         self.samples, self.events = [], []
         self.manual_proxy = {}
+        self.reproduction = None
+        self.reproduction_history = []
+        self._replay_deadline = 0
         self._session_written = False
         self.started = now()
 
@@ -256,6 +262,130 @@ class Manager:
         with self.lock:
             self._save_prefs(self._validated_prefs(options, self.prefs))
 
+    def _record_attempt(self, case):
+        # 只追加当前尝试的快照，避免重复保存此前所有轮次。
+        row = {**case, 'attempts': case['attempts'][-1:], 'timestamp': replay.timestamp()}
+        self._append('reproduction', row)
+        if self.reproduction and case['started'] != self.reproduction['started'] and len(case['attempts']) == 1:
+            self.reproduction_history.append(self.reproduction)
+        self.reproduction = case
+        self._invalidate_share_reviews(self.session_id)
+
+    def _require_baseline(self):
+        if self.busy or self.monitoring:
+            raise ValueError('请等待当前检查或复现结束，或先停止持续观察。')
+        if not self.samples or not self._path().exists():
+            raise ValueError('请先完成一次检查。')
+
+    def start_reproduction(self, data):
+        values = replay.validate(data)
+        with self.lock:
+            self._require_baseline()
+            self._lock_session_for_write()
+            try:
+                if not self.samples:
+                    raise ValueError('原记录已删除，请重新检查。')
+                case = replay.new_case(self.reproduction, values)
+                case['references'] = replay.reference_sites(self.samples[-1], case['target'])
+                self._feedback = threading.Event()
+                self._replay_deadline = replay.elapsed_clock() + replay.WINDOW
+                self.worker = threading.Thread(target=self._run_reproduction, daemon=True)
+                self._record_attempt(case)
+                self.error = ''
+                self.busy = True
+                self.worker.start()
+            except BaseException:
+                if self.reproduction and self.reproduction['status'] == 'running':
+                    self.reproduction['status'] = 'cancelled'
+                    self.reproduction['attempts'][-1].update(outcome='cancelled', ended=replay.timestamp())
+                    try:
+                        self._record_attempt(self.reproduction)
+                    except OSError:
+                        pass
+                self.busy = False
+                self._release_session_lock_if_idle()
+                raise
+
+    def _finish_running(self, values):
+        case = copy.deepcopy(self.reproduction)
+        case['attempts'][-1].update(values, ended=replay.timestamp())
+        case['status'] = 'cancelled' if values['outcome'] == 'cancelled' else 'finishing'
+        self._record_attempt(case)
+        self._feedback.set()
+
+    def finish_reproduction(self, data):
+        values = replay.validate(data, feedback=True)
+        with self.lock:
+            case = self.reproduction
+            if case and case['status'] == 'running':
+                if replay.elapsed_clock() >= self._replay_deadline:
+                    raise ValueError('本轮复现已超时，请重新开始。')
+                self._finish_running(values)
+                return
+            self._require_baseline()
+            if case or values['outcome'] not in ('success', 'occasional'):
+                raise ValueError('请先开始复现。')
+            self._lock_session_for_write()
+            try:
+                if not self.samples:
+                    raise ValueError('原记录已删除，请重新检查。')
+                case = replay.new_case(case, {})
+                case['attempts'][-1].update(values, ended=case['started'])
+                case['status'] = 'completed'
+                self._record_attempt(case)
+            finally:
+                self._release_session_lock_if_idle()
+
+    def _run_reproduction(self):
+        try:
+            while True:
+                with self.lock:
+                    case = self.reproduction
+                    if case['status'] == 'cancelled':
+                        return
+                    if case['status'] == 'finishing':
+                        phase = 'after'
+                    elif replay.elapsed_clock() >= self._replay_deadline:
+                        case['status'] = 'timeout'
+                        case['attempts'][-1].update(outcome='timeout', ended=replay.timestamp())
+                        self._record_attempt(case)
+                        return
+                    else:
+                        phase = 'during' if case['attempts'][-1]['samples'] else 'before'
+                sample = collect_reproduction(case['target'], phase, case['references'])
+                with self.lock:
+                    case = self.reproduction
+                    if case['status'] == 'cancelled':
+                        return
+                    case['attempts'][-1]['samples'].append(sample)
+                    if phase == 'after':
+                        case['status'] = 'completed'
+                    self._record_attempt(case)
+                    if phase == 'after':
+                        return
+                next_sample = min(self._replay_deadline, replay.elapsed_clock() + replay.INTERVAL)
+                # Event.wait 的相对超时可能在睡眠期间暂停，醒来后尽快复核截止时间。
+                while (remaining := next_sample - replay.elapsed_clock()) > 0:
+                    if self._feedback.wait(min(remaining, 0.25)):
+                        break
+        except Exception as exc:
+            with self.lock:
+                self.error = f'复现采样或保存失败（{type(exc).__name__}），已有记录仍保留。'
+                case = self.reproduction
+                if case['status'] == 'running':
+                    case['status'] = 'cancelled'
+                    case['attempts'][-1].update(outcome='cancelled', ended=replay.timestamp())
+                elif case['status'] == 'finishing':
+                    case['status'] = 'completed'
+                try:
+                    self._record_attempt(case)
+                except OSError:
+                    pass
+        finally:
+            with self.lock:
+                self.busy = False
+                self._release_session_lock_if_idle()
+
     def collect(self, options=None, *, save_prefs=True):
         with self.lock:
             if self.busy or self.monitoring:
@@ -265,11 +395,11 @@ class Manager:
             prefs = self._validated_prefs(options, self.prefs)
             if save_prefs:
                 self._save_prefs(prefs)
-            self._launch(prefs)
+            self._launch(prefs, reset_case=save_prefs)
 
-    def _launch(self, opts):
+    def _launch(self, opts, reset_case=False):
         collector_opts = {key: opts[key] for key in ('targets', 'extra_proxy', 'include_logs')}
-        self.worker = threading.Thread(target=self._collect, args=(copy.deepcopy(collector_opts),), daemon=True)
+        self.worker = threading.Thread(target=self._collect, args=(copy.deepcopy(collector_opts), reset_case), daemon=True)
         self._lock_session_for_write()
         self.busy = True
         self.error = ''
@@ -280,11 +410,16 @@ class Manager:
             self._release_session_lock_if_idle()
             raise
 
-    def _collect(self, opts):
+    def _collect(self, opts, reset_case):
         try:
             sample = self.collector(**opts)
             with self.lock:
                 previous = self.samples[-1] if self.samples else None
+                if reset_case and self.reproduction:
+                    self._append('archive_reproduction', dict(timestamp=now()))
+                    self.reproduction_history.append(self.reproduction)
+                    self.reproduction = None
+                    self._invalidate_share_reviews(self.session_id)
                 self._append('sample', sample)
                 self.samples.append(sample)
                 if previous:
@@ -313,7 +448,7 @@ class Manager:
             self._save_prefs(prefs)
             self._new_session()
             self.interval, self.duration = interval, duration
-            self.deadline = time.monotonic() + duration
+            self.deadline = replay.elapsed_clock() + duration
             self.stop_event = threading.Event()
             event = self.stop_event
             self._session_lock_fd = self._acquire_session_lock(self._path().with_suffix('.lock'))
@@ -329,13 +464,13 @@ class Manager:
                 raise
 
     def _monitor(self, opts, event):
-        next_run = time.monotonic()
+        next_run = replay.elapsed_clock()
         try:
-            while not event.is_set() and time.monotonic() < self.deadline:
+            while not event.is_set() and replay.elapsed_clock() < self.deadline:
                 with self.lock:
-                    if not event.is_set() and not self.busy and next_run <= time.monotonic() < self.deadline:
+                    if not event.is_set() and not self.busy and next_run <= replay.elapsed_clock() < self.deadline:
                         self._launch(opts)
-                        next_run = time.monotonic() + self.interval
+                        next_run = replay.elapsed_clock() + self.interval
                 event.wait(0.25)
         finally:
             with self.lock:
@@ -358,7 +493,7 @@ class Manager:
 
     def sample_now(self):
         with self.lock:
-            if not self.monitoring or self.stop_event.is_set() or time.monotonic() >= self.deadline:
+            if not self.monitoring or self.stop_event.is_set() or replay.elapsed_clock() >= self.deadline:
                 raise ValueError('请先开始持续观察。')
             if self.busy:
                 raise ValueError('当前正在采集，请等待完成后再补采。')
@@ -368,12 +503,13 @@ class Manager:
         with self.lock:
             if session is None or session == self.session_id:
                 return present_history(dict(session_id=self.session_id, samples=self.samples, events=self.events,
-                                            manual_proxy=self.manual_proxy))
+                                            manual_proxy=self.manual_proxy, reproduction=self.reproduction,
+                                            reproduction_history=self.reproduction_history, _deadline=self._replay_deadline))
             return self._read_history(session)
 
     def _read_history(self, session):
         path = self._path(session)
-        result = dict(session_id=session, samples=[], events=[], warnings=[], manual_proxy={})
+        result = dict(session_id=session, samples=[], events=[], warnings=[], manual_proxy={}, reproduction=None, reproduction_history=[])
         with path.open(encoding='utf-8') as f:
             for line in f:
                 try:
@@ -382,6 +518,22 @@ class Manager:
                         result['samples'].append(row['data'])
                     elif row['kind'] == 'event':
                         result['events'].append(row['data'])
+                    elif row['kind'] == 'archive_reproduction':
+                        if result['reproduction']:
+                            result['reproduction_history'].append(result['reproduction'])
+                            result['reproduction'] = None
+                    elif row['kind'] == 'reproduction':
+                        case = row['data']
+                        case.pop('timestamp', None)
+                        previous = result['reproduction']
+                        if previous:
+                            if previous['started'] == case['started']:
+                                case['attempts'] = previous['attempts'][:-1] + case['attempts']
+                            elif all(previous[k] == case[k] for k in replay.IDENTITY):
+                                case['attempts'] = previous['attempts'] + case['attempts']
+                            else:
+                                result['reproduction_history'].append(previous)
+                        result['reproduction'] = case
                     elif row['kind'] == 'manual_proxy':
                         manual = validate_manual_proxy(row['data']['manual_proxy'])
                         result['manual_proxy'] = manual if any(manual.values()) else {}
@@ -475,9 +627,11 @@ class Manager:
         with self.lock:
             session = assess_session(self.samples, self.events)
             return dict(busy=self.busy, monitoring=self.monitoring, interval=self.interval,
-                duration=self.duration, remaining=max(0, int(self.deadline-time.monotonic())) if self.monitoring else 0,
+                duration=self.duration, remaining=max(0, int(self.deadline-replay.elapsed_clock())) if self.monitoring else 0,
                 error=self.error, samples=_present_samples(self.samples[-300:], session), events=copy.deepcopy(self.events[-1000:]),
                 session_assessment=session, detected_proxies=detected,
+                reproduction=replay.present(self.reproduction, self._replay_deadline),
+                reproduction_history=[replay.present(c) for c in self.reproduction_history[-10:]],
                 sessions=copy.deepcopy(self._sessions()), session_id=self.session_id, data_dir=str(self.directory),
                 manual_proxy=copy.deepcopy(self.manual_proxy), prefs=copy.deepcopy(self.prefs))
 
@@ -522,6 +676,13 @@ class Manager:
 
     def close(self):
         self.stop()
+        with self.lock:
+            if self.reproduction and self.reproduction['status'] == 'running':
+                # 已到期时由采样线程保存超时结果，退出仍需等待在途请求结束。
+                if replay.elapsed_clock() < self._replay_deadline:
+                    self._finish_running(dict(outcome='cancelled', error=''))
+                else:
+                    self._feedback.set()
         worker = self.worker
         if worker and worker.is_alive():
-            worker.join(timeout=25)
+            worker.join(timeout=replay.FINISH_GRACE)
